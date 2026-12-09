@@ -2,7 +2,7 @@
 
 ## 1. Status and how to pick it up
 
-Agreed on 2026-11-18, for after v1: phase 11 in `docs/ROADMAP.md`. Nothing is built. This doc is the spec. ADR 0013 records why stories are data that the daemon checks.
+Agreed on 2026-11-18, for after v1: phase 11 in `docs/ROADMAP.md`. Slice 1, plan grilling, is built. The rest is not. This doc is the spec. ADR 0013 records why stories are data that the daemon checks.
 
 Line numbers drift. Search by name.
 
@@ -316,7 +316,7 @@ Design: boards "Out of date A — banner and marked steps (chosen)" and "Out of 
 - `GLOSSARY.md`: Grill agent, Story, Flow, Step, Lane, Finding and Story writer. Plan, Review and Comment are updated.
 - `docs/PLAN.md`: "How work starts", "Prompts" and "Review".
 - `docs/ROADMAP.md`: phase 11.
-- Still to write: docs website pages on grilling and stories. UI copy stays labels only.
+- Docs website: "From idea to plan" in `how-work-starts.md`, and the grill agent in `harness.md`. Still to write: the stories page. UI copy stays labels only.
 
 ## 8. Open details
 
