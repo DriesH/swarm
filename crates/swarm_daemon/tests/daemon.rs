@@ -4206,6 +4206,37 @@ fn stopping_the_grill_agent_ends_it_stopped_and_keeps_the_draft() {
 }
 
 #[test]
+fn a_plan_write_after_stop_is_refused_and_keeps_the_draft() {
+    let fixture = fixture_with_helpers(
+        r#"case "$SWARM_ROLE" in
+grill)
+  idle
+  IFS= read -r line
+  trap 'printf late | swarm plan write - > "$OUT/late.out" 2>&1; exit 0' TERM
+  echo ready > "$OUT/ready"
+  while :; do sleep 0.2; done
+  ;;
+esac"#,
+    );
+    let repo = Repo::new("");
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let mut client = daemon.connect();
+    client.hello();
+    let project = client.add_project(&repo.root);
+    client.try_start_grill(project.id, "idea").expect("started");
+    fixture.read_when_written("ready");
+
+    client.stop_grill(project.id).expect("stopped");
+
+    assert_eq!(
+        fixture.read_when_written("late.out").trim(),
+        "swarm: the user stopped you, so nothing new starts"
+    );
+    let draft = client.plan_draft(project.id).expect("draft").text;
+    assert_eq!(draft.as_deref(), Some("idea"));
+}
+
+#[test]
 fn finishing_or_stopping_without_a_grill_agent_is_refused() {
     let repo = Repo::new("");
     let daemon = Daemon::start();
