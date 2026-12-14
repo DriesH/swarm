@@ -26,7 +26,7 @@ use crate::session::Session;
     name = "swarm",
     version,
     about = "Talk to Swarm from an agent terminal",
-    long_about = "Talk to Swarm from an agent terminal.\n\nWhich commands work depends on your role: orchestrators spawn, send, merge, stop, notify, agents, confirm, task rename, pr draft and tile (for their workers); workers ask, report and tile (for themselves); workers and orchestrators commit; the Start orchestrator makes tasks; every agent can read, wait, exit and run terminals.\nA text of - is read from stdin."
+    long_about = "Talk to Swarm from an agent terminal.\n\nWhich commands work depends on your role: orchestrators spawn, send, merge, stop, notify, agents, confirm, task rename, pr draft and tile (for their workers); workers ask, report and tile (for themselves); orchestrators start the story writer (story start); workers and orchestrators commit and post review stories (story post, story schema); the Start orchestrator makes tasks; every agent can read, wait, exit and run terminals.\nA text of - is read from stdin."
 )]
 struct Cli {
     /// Print the raw result as JSON.
@@ -124,6 +124,12 @@ enum Action {
         #[command(subcommand)]
         action: PlanAction,
     },
+    /// Start the story writer (orchestrator), post a review story, or print its JSON Schema
+    /// (worker, orchestrator).
+    Story {
+        #[command(subcommand)]
+        action: StoryAction,
+    },
     /// Make a worker's tile large or small again (orchestrator for its workers, worker
     /// for itself).
     Tile {
@@ -202,6 +208,20 @@ enum PlanAction {
         /// The file that holds the plan; - reads stdin.
         file: std::path::PathBuf,
     },
+}
+
+#[derive(Subcommand, Debug)]
+enum StoryAction {
+    /// Start the story writer, a worker that writes the review story of the task
+    /// (orchestrator).
+    Start,
+    /// Check the story in FILE (or stdin with `-`) against the Merged diff and keep it.
+    Post {
+        /// The file that holds the story JSON; - reads stdin.
+        file: std::path::PathBuf,
+    },
+    /// Print the JSON Schema of a story.
+    Schema,
 }
 
 #[derive(Subcommand, Debug)]
@@ -394,6 +414,7 @@ impl Action {
             Self::Confirm => Command::Confirm,
             Self::Pr { action } => action.command(stdin)?,
             Self::Plan { action } => action.command(stdin)?,
+            Self::Story { action } => action.command(stdin)?,
             Self::Tile { action } => action.command(),
             Self::Task { action } => action.command(stdin)?,
             Self::Exit => Command::Exit,
@@ -447,6 +468,27 @@ impl PlanAction {
         };
 
         Ok(Command::PlanWrite { text })
+    }
+}
+
+impl StoryAction {
+    fn command(self, stdin: &mut impl std::io::Read) -> Result<Command, String> {
+        let file = match self {
+            Self::Start => return Ok(Command::StoryStart),
+            Self::Schema => return Ok(Command::StorySchema),
+            Self::Post { file } => file,
+        };
+
+        let json = if file.as_os_str() == "-" {
+            read_all(stdin)?
+        } else {
+            let mut file_handle = std::fs::File::open(&file)
+                .map_err(|error| format!("cannot read {}: {error}", file.display()))?;
+
+            read_all(&mut file_handle)?
+        };
+
+        Ok(Command::StoryPost { json })
     }
 }
 
@@ -1077,6 +1119,26 @@ mod tests {
                 text: "## What\nlogin\n".to_owned(),
             }
         );
+    }
+
+    #[test]
+    fn story_post_reads_the_story_from_stdin_with_a_dash() {
+        assert_eq!(
+            command(&["story", "post", "-"], "{}"),
+            Command::StoryPost {
+                json: "{}".to_owned(),
+            }
+        );
+    }
+
+    #[test]
+    fn story_start_takes_no_arguments() {
+        assert_eq!(command(&["story", "start"], ""), Command::StoryStart);
+    }
+
+    #[test]
+    fn story_schema_takes_no_arguments() {
+        assert_eq!(command(&["story", "schema"], ""), Command::StorySchema);
     }
 
     #[test]

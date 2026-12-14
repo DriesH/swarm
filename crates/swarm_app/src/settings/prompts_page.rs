@@ -20,19 +20,27 @@ use crate::workspace::DataSource;
 fn sample_prompts() -> Vec<PromptInfo> {
     let folder = Path::new("/Users/sam/.config/swarm/prompts");
 
-    ["orchestrator", "worker", "start", "plan", "pr", "grill"]
-        .into_iter()
-        .map(|name| PromptInfo {
-            name: name.to_owned(),
-            layer: if name == "worker" {
-                PromptLayer::User
-            } else {
-                PromptLayer::BuiltIn
-            },
-            user_path: folder.join(format!("{name}.md")),
-            project_path: None,
-        })
-        .collect()
+    [
+        "orchestrator",
+        "worker",
+        "start",
+        "plan",
+        "pr",
+        "grill",
+        "story",
+    ]
+    .into_iter()
+    .map(|name| PromptInfo {
+        name: name.to_owned(),
+        layer: if name == "worker" {
+            PromptLayer::User
+        } else {
+            PromptLayer::BuiltIn
+        },
+        user_path: folder.join(format!("{name}.md")),
+        project_path: None,
+    })
+    .collect()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -18,6 +18,7 @@ pub mod agent;
 mod client;
 pub mod creatures;
 mod daemon_stop;
+pub mod story;
 
 pub use client::{
     Client, ClientError, CommentEvent, MessageEvent, PlanDraftEvent, PrEvent, ProjectConfigRead,
@@ -25,7 +26,7 @@ pub use client::{
 pub use daemon_stop::{Host, Signal, StopError, System, stop_daemon};
 
 /// Bumped on every incompatible change; the daemon refuses other versions.
-pub const VERSION: u32 = 31;
+pub const VERSION: u32 = 32;
 
 /// The most messages [`Request::ListMessages`] returns.
 pub const MESSAGES_LISTED: usize = 500;
@@ -360,6 +361,9 @@ pub enum MessageKind {
     /// From Swarm: new work made the user's approval outdated, so the approval and the
     /// pull request draft are gone. The next approval asks for a new draft.
     ApprovalReset,
+    /// From Swarm: every worker is done and the task has no current review story, so the
+    /// orchestrator starts the story writer.
+    Story,
 }
 
 impl MessageKind {
@@ -377,6 +381,7 @@ impl MessageKind {
             Self::PrDraft => "pr draft",
             Self::WritePlan => "write plan",
             Self::ApprovalReset => "approval reset",
+            Self::Story => "story",
         }
     }
 }

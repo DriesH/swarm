@@ -2776,6 +2776,9 @@ sleep 30"#,
             "confirm",
             "task_rename",
             "pr_draft",
+            "story_start",
+            "story_post",
+            "story_schema",
             "tile_grow",
             "tile_shrink",
             "terminal_spawn",
@@ -4662,7 +4665,10 @@ fn listing_messages_returns_the_conversation_with_delivery_times() {
     let messages = client.list_messages(task.project, Some(task.id));
     let kinds: Vec<MessageKind> = messages.iter().map(|message| message.kind).collect();
 
-    assert_eq!(kinds, [MessageKind::Brief, MessageKind::Report]);
+    assert_eq!(
+        kinds,
+        [MessageKind::Brief, MessageKind::Brief, MessageKind::Report]
+    );
     assert!(messages.windows(2).all(|pair| pair[0].id < pair[1].id));
     assert!(
         messages
@@ -11744,7 +11750,15 @@ fn outside_any_project_every_prompt_is_built_in_and_its_user_path_is_in_the_conf
     let names: Vec<_> = prompts.iter().map(|prompt| prompt.name.as_str()).collect();
     assert_eq!(
         names,
-        ["orchestrator", "worker", "start", "plan", "pr", "grill"]
+        [
+            "orchestrator",
+            "worker",
+            "start",
+            "plan",
+            "pr",
+            "grill",
+            "story"
+        ]
     );
     for prompt in &prompts {
         assert_eq!(prompt.layer, PromptLayer::BuiltIn, "{}", prompt.name);
@@ -12247,7 +12261,11 @@ fn an_orchestrator_grows_and_shrinks_its_worker_and_every_client_sees_it() {
 
     let messages = client.list_messages(task.project, Some(task.id));
     let kinds: Vec<MessageKind> = messages.iter().map(|message| message.kind).collect();
-    assert_eq!(kinds, [MessageKind::Brief], "only the brief of the worker");
+    assert_eq!(
+        kinds,
+        [MessageKind::Brief, MessageKind::Brief],
+        "the briefs of the orchestrator and the worker"
+    );
     let store = database(&daemon);
     assert!(!store.has_unread(worker.id).expect("unread"));
     assert!(!store.has_unread(task.agents[0].id).expect("unread"));
@@ -12280,7 +12298,11 @@ fn a_worker_resizes_its_own_tile_without_a_name_or_with_its_own_id() {
     assert_eq!(said_by(&fixture, "grow.code"), "0");
     let messages = client.list_messages(task.project, Some(task.id));
     let kinds: Vec<MessageKind> = messages.iter().map(|message| message.kind).collect();
-    assert_eq!(kinds, [MessageKind::Brief], "only the brief of the worker");
+    assert_eq!(
+        kinds,
+        [MessageKind::Brief, MessageKind::Brief],
+        "the briefs of the orchestrator and the worker"
+    );
 }
 
 #[test]
@@ -12354,8 +12376,8 @@ fn a_worker_is_refused_a_tile_request_for_any_other_agent() {
     let kinds: Vec<MessageKind> = messages.iter().map(|message| message.kind).collect();
     assert_eq!(
         kinds,
-        [MessageKind::Brief, MessageKind::Brief],
-        "only the briefs of the two workers"
+        [MessageKind::Brief, MessageKind::Brief, MessageKind::Brief],
+        "the briefs of the orchestrator and the two workers"
     );
 }
 
@@ -13575,4 +13597,522 @@ fn an_empty_branch_prefix_in_the_settings_makes_a_bare_slug_branch() {
     let task = client.create_task(task_named(project.id, "Fix the login"));
 
     assert_eq!(task.branch, "fix-the-login");
+}
+
+/// A story with one step whose code is `src.txt` lines 1 to `last`.
+fn story_script(name: &str, last: u32) -> String {
+    format!(
+        r#"  cat > "$OUT/{name}.json" <<'JSON'
+{{"title":"Work","overview":"What it does.","lanes":[{{"id":"app","label":"App"}}],
+"flows":[{{"id":"flow","title":"A flow","summary":"What happens.","steps":[{{"id":"step",
+"title":"A step","lane":"app","what":"It happens.","code":[{{"path":"src.txt","lines":[1,{last}]}}]}}]}}]}}
+JSON
+  swarm story post "$OUT/{name}.json" > "$OUT/{name}.out" 2>&1
+  echo $? > "$OUT/{name}.code"
+"#
+    )
+}
+
+#[test]
+fn a_worker_posts_a_story_and_the_check_refuses_an_uncovered_line() {
+    let fixture = fixture_with_helpers(&format!(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  swarm spawn api --brief "write a story" > "$OUT/spawn.out" 2>&1
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  working
+  printf 'one\ntwo\nthree\n' > src.txt
+  git add src.txt
+  commit "add src"
+{bad}{good}  swarm story schema > "$OUT/schema.out" 2>&1
+  echo done > "$OUT/finished"
+  sleep 30
+  ;;
+esac"#,
+        bad = story_script("bad", 2),
+        good = story_script("good", 3),
+    ));
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (_client, _task) = start_task_of(&daemon, &repo, AgentKind::Codex);
+
+    fixture.read_when_written("finished");
+
+    assert_eq!(fixture.read_when_written("bad.code").trim(), "1");
+    assert_eq!(
+        fixture.read_when_written("bad.out").trim(),
+        "swarm: uncovered: src.txt 3"
+    );
+    assert_eq!(fixture.read_when_written("good.code").trim(), "0");
+    let posted = fixture.read_when_written("good.out");
+    assert!(posted.starts_with("story posted at "), "{posted}");
+    let schema = fixture.read_when_written("schema.out");
+    assert!(schema.contains("\"$schema\""), "{schema}");
+}
+
+#[test]
+fn the_start_orchestrator_cannot_post_a_story_or_read_its_schema() {
+    let fixture = fixture_with_helpers(
+        r#"case "$SWARM_ROLE" in
+start_orchestrator)
+  echo '{}' > "$OUT/story.json"
+  swarm story post "$OUT/story.json" > "$OUT/post.out" 2>&1
+  echo $? > "$OUT/post.code"
+  swarm story schema > "$OUT/schema.out" 2>&1
+  sleep 30
+  ;;
+*)
+  idle
+  sleep 30
+  ;;
+esac"#,
+    );
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let mut client = daemon.connect();
+    client.hello();
+    let project = client.add_project(&repo.root);
+
+    client.start_orchestrator(project.id);
+
+    assert_eq!(
+        fixture.read_when_written("post.out").trim(),
+        "swarm: only an agent of a task can post a story"
+    );
+    assert_eq!(fixture.read_when_written("post.code").trim(), "1");
+    assert_eq!(
+        fixture.read_when_written("schema.out").trim(),
+        "swarm: only an agent of a task can read the story schema"
+    );
+}
+
+/// A task whose worker commits `src.txt` and whose orchestrator asks for a story when it
+/// gets the `story` message. The story writer runs `writer`, then reports. The orchestrator
+/// rests once at `go-a` and again at `go-b`, after it started the story writer.
+fn story_fixture(writer: &str) -> Fixture {
+    notice_fixture(&format!(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  swarm spawn api --kind claude --brief "build" > "$OUT/spawn.out" 2>&1
+  gate go-a
+  working
+  finished
+  mark rested-a
+  IFS= read -r message
+  echo "$message" > "$OUT/story-message"
+  working
+  swarm story start > "$OUT/start.out" 2>&1
+  gate go-b
+  finished
+  mark rested-b
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  working
+  case "$SWARM_AGENT_NAME" in
+  story*)
+{writer}
+    swarm report "story posted" > "$OUT/report.out" 2>&1
+    mark writer-done
+    finished
+    ;;
+  *)
+    printf 'one\ntwo\nthree\n' > src.txt
+    git add src.txt
+    commit "add src"
+    finished
+    ;;
+  esac
+  sleep 30
+  ;;
+esac"#
+    ))
+}
+
+fn turn_stories_off(fixture: &Fixture) {
+    let mut settings = std::fs::OpenOptions::new()
+        .append(true)
+        .open(fixture.settings())
+        .expect("open the settings");
+
+    settings
+        .write_all(b"\n[review]\nwrite_stories = false\n")
+        .expect("write the settings");
+}
+
+fn start_story_task(fixture: &Fixture) -> (Daemon, Client, TaskInfo, Repo) {
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (mut client, task) = start_task(&daemon, &repo);
+    client.notices_until(is_worker_with(AgentStatus::Done));
+
+    (daemon, client, task, repo)
+}
+
+#[test]
+fn the_orchestrator_gets_a_story_message_and_the_notice_waits() {
+    let fixture = story_fixture("    :");
+    let (_daemon, mut client, _task, _repo) = start_story_task(&fixture);
+
+    fixture.open_gate("go-a");
+    let message = client.wait_for_message(|message| message.kind == MessageKind::Story);
+
+    assert!(message.from.is_none());
+    assert!(
+        message.text.contains("swarm story start"),
+        "{}",
+        message.text
+    );
+    assert!(client.notices_after_a_pause().is_empty());
+}
+
+#[test]
+fn the_notice_comes_when_the_story_writer_posted_and_the_orchestrator_rests() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (daemon, mut client, task, _repo) = start_story_task(&fixture);
+    let orchestrator = task.agents[0].id;
+
+    fixture.open_gate("go-a");
+    client.wait_for_message(|message| message.kind == MessageKind::Story);
+    fixture.read_when_written("writer-done");
+    assert!(client.notices_after_a_pause().is_empty());
+    fixture.open_gate("go-b");
+    let notice = client.next_notice();
+
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        orchestrator,
+        "Agent task",
+    );
+    let posted = fixture.read_when_written("good.out");
+    assert!(posted.starts_with("story posted at "), "{posted}");
+    assert!(
+        database(&daemon)
+            .story(task.id)
+            .expect("read the story")
+            .is_some()
+    );
+    assert!(client.notices_after_a_pause().is_empty());
+}
+
+#[test]
+fn the_notice_comes_when_the_story_writer_ends_without_a_story() {
+    let fixture = story_fixture("    :");
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+
+    fixture.open_gate("go-a");
+    client.wait_for_message(|message| message.kind == MessageKind::Story);
+    fixture.read_when_written("writer-done");
+    assert!(client.notices_after_a_pause().is_empty());
+    fixture.open_gate("go-b");
+    let notice = client.next_notice();
+
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        task.agents[0].id,
+        "Agent task",
+    );
+}
+
+#[test]
+fn with_stories_off_the_notice_comes_at_once_and_no_story_is_asked() {
+    let fixture = story_fixture("    :");
+    turn_stories_off(&fixture);
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+
+    fixture.open_gate("go-a");
+    let notice = client.next_notice();
+
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        task.agents[0].id,
+        "Agent task",
+    );
+    assert!(client.notices_after_a_pause().is_empty());
+    assert!(!fixture.out.join("story-message").exists());
+}
+
+#[test]
+fn an_empty_merged_diff_sends_the_notice_at_once() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  swarm spawn api --kind claude --brief "build" > "$OUT/spawn.out" 2>&1
+  gate go-a
+  working
+  finished
+  IFS= read -r message
+  echo "$message" > "$OUT/story-message"
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  working
+  finished
+  sleep 30
+  ;;
+esac"#,
+    );
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+
+    fixture.open_gate("go-a");
+    let notice = client.next_notice();
+
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        task.agents[0].id,
+        "Agent task",
+    );
+    assert!(client.notices_after_a_pause().is_empty());
+    assert!(!fixture.out.join("story-message").exists());
+}
+
+const STORY_START_SCRIPT: &str = r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  swarm story start > "$OUT/first.out" 2>&1
+  swarm story start > "$OUT/second.out" 2>&1
+  swarm stop story > "$OUT/stop.out" 2>&1
+  for attempt in $(seq 1 100); do
+    swarm story start > "$OUT/third.out" 2>&1 && break
+    sleep 0.1
+  done
+  mark third-done
+  sleep 30
+  ;;
+*)
+  working
+  sleep 30
+  ;;
+esac"#;
+
+const STORY_IDLE_START_SCRIPT: &str = r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  swarm story start > "$OUT/first.out" 2>&1
+  for attempt in $(seq 1 100); do
+    swarm story start > "$OUT/second.out" 2>&1 && break
+    sleep 0.1
+  done
+  mark second-done
+  sleep 30
+  ;;
+*)
+  idle
+  sleep 30
+  ;;
+esac"#;
+
+#[test]
+fn the_story_writer_starts_once_at_a_time_and_takes_the_next_free_name() {
+    let fixture = notice_fixture(STORY_START_SCRIPT);
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (_client, _task) = start_task(&daemon, &repo);
+
+    fixture.open_gate("go");
+    fixture.read_when_written("third-done");
+
+    let first = fixture.read_when_written("first.out");
+    assert!(
+        first.starts_with("started story writer story (agent "),
+        "{first}"
+    );
+    assert_eq!(
+        fixture.read_when_written("second.out").trim(),
+        "swarm: the story writer story is still working"
+    );
+    let third = fixture.read_when_written("third.out");
+    assert!(
+        third.starts_with("started story writer story-2 (agent "),
+        "{third}"
+    );
+}
+
+#[test]
+fn an_idle_story_writer_does_not_block_the_next_one() {
+    let fixture = notice_fixture(STORY_IDLE_START_SCRIPT);
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (_client, _task) = start_task(&daemon, &repo);
+
+    fixture.open_gate("go");
+    fixture.read_when_written("second-done");
+
+    let second = fixture.read_when_written("second.out");
+    assert!(
+        second.starts_with("started story writer story-2 (agent "),
+        "{second}"
+    );
+}
+
+#[test]
+fn a_resumed_story_writer_gets_the_story_prompt() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  swarm story start > "$OUT/start.out" 2>&1
+  gate stop
+  swarm stop story > "$OUT/stop.out" 2>&1
+  sleep 30
+  ;;
+*)
+  hook '{"hook_event_name":"SessionStart","session_id":"story-session"}'
+  idle
+  sleep 30
+  ;;
+esac"#,
+    );
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (mut client, _task) = start_task(&daemon, &repo);
+
+    fixture.open_gate("go");
+    let writer = client
+        .wait_for_message(|message| {
+            message.kind == MessageKind::Brief && message.text.starts_with("Write the review story")
+        })
+        .to;
+    wait_for_confirmed_session(&daemon, writer);
+    fixture.open_gate("stop");
+    client
+        .wait_for_agent(|agent| agent.id == writer && agent.lifecycle == AgentLifecycle::Resumable);
+    let prompt = daemon
+        .home
+        .join("agents")
+        .join(writer.0.to_string())
+        .join("system-prompt.md");
+    std::fs::remove_file(&prompt).expect("remove the first prompt");
+
+    client.resume(writer).expect("resumed");
+
+    let text = fixture.read_when(&prompt.to_string_lossy(), |text| !text.is_empty());
+    assert!(text.contains("- Role: story writer"), "{text}");
+    assert!(
+        text.contains("You are the story writer of this task."),
+        "{text}"
+    );
+}
+
+#[test]
+fn story_start_is_refused_for_a_worker_and_when_stories_are_off() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  swarm story start > "$OUT/off.out" 2>&1
+  swarm spawn api --kind claude --brief "build" > "$OUT/spawn.out" 2>&1
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  swarm story start > "$OUT/worker.out" 2>&1
+  sleep 30
+  ;;
+esac"#,
+    );
+    turn_stories_off(&fixture);
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (_client, _task) = start_task(&daemon, &repo);
+
+    assert_eq!(
+        fixture.read_when_written("off.out").trim(),
+        "swarm: review stories are off (Settings › General)"
+    );
+    assert_eq!(
+        fixture.read_when_written("worker.out").trim(),
+        "swarm: only a task's orchestrator can start the story writer"
+    );
+}
+
+#[test]
+fn the_story_writer_gets_the_range_and_the_first_message_as_brief_and_is_stored_as_one() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  swarm story start > "$OUT/start.out" 2>&1
+  sleep 30
+  ;;
+*)
+  idle
+  sleep 30
+  ;;
+esac"#,
+    );
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (mut client, task) = start_task(&daemon, &repo);
+    let orchestrator = task.agents[0].id;
+
+    fixture.open_gate("go");
+    let brief = client.wait_for_message(|message| {
+        message.kind == MessageKind::Brief && message.text.starts_with("Write the review story")
+    });
+
+    let commit = git_output(&task.worktree, &["rev-parse", "HEAD"]);
+    let commit = commit.trim();
+    assert_eq!(
+        brief.text,
+        format!(
+            "Write the review story of task Agent task.\n\nBase: {commit}\nHead: {commit}\n\nThe task's brief:\n\nlead the task"
+        )
+    );
+    let started = fixture.read_when_written("start.out");
+    assert!(
+        started.starts_with("started story writer story (agent "),
+        "{started}"
+    );
+    let store = database(&daemon);
+    let writer = store.agent(brief.to).expect("read").expect("the agent");
+    assert!(writer.story_writer);
+    assert_eq!(writer.info.role, AgentRole::Worker);
+    assert!(
+        !store
+            .agent(orchestrator)
+            .expect("read")
+            .expect("the agent")
+            .story_writer
+    );
 }

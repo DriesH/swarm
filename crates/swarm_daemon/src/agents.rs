@@ -107,6 +107,8 @@ pub(crate) struct Plan {
     skip_permissions: bool,
     max_agents_per_task: u32,
     max_agents_total: u32,
+    /// A worker that writes the review story of the task.
+    story_writer: bool,
 }
 
 impl Plan {
@@ -115,6 +117,13 @@ impl Plan {
         if let Some(model) = model {
             self.model = model;
         }
+
+        self
+    }
+
+    /// Makes the agent a story writer: a worker with the `story.md` prompt.
+    pub(crate) fn into_story_writer(mut self) -> Self {
+        self.story_writer = true;
 
         self
     }
@@ -433,6 +442,8 @@ pub(crate) struct Agents {
     removing: Mutex<HashSet<ProjectId>>,
     /// When each task last told the user it is ready for review. In memory only.
     reviews: Mutex<HashMap<TaskId, ReviewWatch>>,
+    /// Decides what happens when a task is ready for review. Without one, the notice goes out.
+    on_ready: Mutex<Option<ReadyHook>>,
     /// The daemon is stopping, so agents that end are not broken.
     shutting_down: AtomicBool,
     /// The last settings error that was logged, so one error is logged once.
@@ -460,8 +471,36 @@ struct ReviewWatch {
     resting: bool,
     /// The orchestrator began to rest while it asked the user for a decision.
     asked: bool,
-    /// The notice went out and no worker has worked since.
+    /// The round is claimed: the notice is out or being decided. No worker has worked since.
     sent: bool,
+    /// Counts the claims, so a slow check of an older round can tell it is stale.
+    claim: u64,
+    /// Whether a review story holds the notice back.
+    story: StoryHold,
+}
+
+/// The swarm is ready for review: the orchestrator rests and every worker is done.
+#[derive(Clone)]
+pub(crate) struct ReviewReady {
+    pub(crate) task: TaskId,
+    pub(crate) orchestrator: AgentInfo,
+    pub(crate) name: String,
+    /// The claim of the watch this value was made for.
+    pub(crate) claim: u64,
+}
+
+type ReadyHook = Arc<dyn Fn(ReviewReady) + Send + Sync>;
+
+/// Where the review story of a task stands. The number is the fingerprint of the Merged
+/// diff the story was asked for.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum StoryHold {
+    #[default]
+    NotAsked,
+    /// Asked, and the orchestrator has not acted on it yet.
+    Waiting(u64),
+    /// The orchestrator acted, or a worker worked. The next rest is not held.
+    Asked(u64),
 }
 
 impl ReviewWatch {
@@ -473,6 +512,9 @@ impl ReviewWatch {
         }
         if !rests {
             self.asked = false;
+            if let StoryHold::Waiting(fingerprint) = self.story {
+                self.story = StoryHold::Asked(fingerprint);
+            }
         }
 
         self.resting = rests;
@@ -481,12 +523,32 @@ impl ReviewWatch {
     /// The orchestrator rests and the user has not heard yet, so only a worker can still
     /// hold the notice back.
     fn may_be_ready(&self) -> bool {
-        self.resting && !self.asked && !self.sent
+        self.resting && !self.asked && !self.sent && !matches!(self.story, StoryHold::Waiting(_))
+    }
+
+    /// The claim of `ready` is the current one and the orchestrator still rests.
+    fn holds(&self, claim: u64) -> bool {
+        self.claim == claim && self.sent && self.resting
+    }
+
+    /// Turns a current claim into a wait for the story of `fingerprint`.
+    fn hold(&mut self, claim: u64, fingerprint: u64) -> bool {
+        if !self.holds(claim) {
+            return false;
+        }
+
+        self.sent = false;
+        self.story = StoryHold::Waiting(fingerprint);
+
+        true
     }
 
     /// A worker works, so the next time the swarm rests is news again.
     fn worker_worked(&mut self) {
         self.sent = false;
+        if let StoryHold::Waiting(fingerprint) = self.story {
+            self.story = StoryHold::Asked(fingerprint);
+        }
     }
 }
 
@@ -497,15 +559,19 @@ fn workers_done(agents: &[AgentInfo]) -> bool {
         .filter(|agent| agent.role == AgentRole::Worker)
         .peekable();
 
-    workers.peek().is_some()
-        && workers.all(|worker| match worker.lifecycle {
-            AgentLifecycle::Starting => false,
-            AgentLifecycle::Running => !matches!(
-                worker.status,
-                AgentStatus::Unknown | AgentStatus::Working | AgentStatus::Blocked(_)
-            ),
-            AgentLifecycle::Resumable | AgentLifecycle::Stopped => true,
-        })
+    workers.peek().is_some() && workers.all(|worker| !is_busy(worker))
+}
+
+/// The agent is starting, or runs and works, waits on something or is not known yet.
+pub(crate) fn is_busy(agent: &AgentInfo) -> bool {
+    match agent.lifecycle {
+        AgentLifecycle::Starting => true,
+        AgentLifecycle::Running => matches!(
+            agent.status,
+            AgentStatus::Unknown | AgentStatus::Working | AgentStatus::Blocked(_)
+        ),
+        AgentLifecycle::Resumable | AgentLifecycle::Stopped => false,
+    }
 }
 
 /// Gets the agent and whether the user stopped it.
@@ -534,6 +600,7 @@ impl Agents {
             closing: Mutex::default(),
             removing: Mutex::default(),
             reviews: Mutex::default(),
+            on_ready: Mutex::default(),
             shutting_down: AtomicBool::new(false),
             settings_error: Mutex::default(),
             settings_warnings: Mutex::default(),
@@ -920,6 +987,7 @@ impl Agents {
             skip_permissions: settings.agents.skip_permissions,
             max_agents_per_task: settings.agents.max_agents_per_task,
             max_agents_total: settings.agents.max_agents_total,
+            story_writer: false,
         })
     }
 
@@ -938,6 +1006,11 @@ impl Agents {
     /// The start of the branch of a new task, from the settings.
     pub(crate) fn branch_prefix(&self) -> String {
         self.settings().tasks.branch_prefix
+    }
+
+    /// Whether a finished task gets a review story.
+    pub(crate) fn write_stories(&self) -> bool {
+        self.settings().review.write_stories
     }
 
     /// The agent kind the settings pick for orchestrators.
@@ -973,6 +1046,7 @@ impl Agents {
         let token = new_token().context("cannot make a token")?;
 
         let info = lock(&self.store).add_agent(&NewAgent {
+            story_writer: plan.story_writer,
             project: place.project,
             task: place.task,
             role: plan.role,
@@ -1056,9 +1130,12 @@ impl Agents {
             bail!("the daemon is stopping");
         }
 
-        let plan = self
+        let mut plan = self
             .plan(info.kind, info.role)?
             .with_model(Some(info.model.clone()));
+        if stored.story_writer {
+            plan = plan.into_story_writer();
+        }
         let (task_name, env) = self.resume_env(&info)?;
         let token = new_token().context("cannot make a token")?;
 
@@ -1403,9 +1480,15 @@ impl Agents {
             .map(|project| project.path)
             .context("the project is gone")?;
 
+        let file = if plan.story_writer {
+            PromptFile::Story
+        } else {
+            PromptFile::for_role(plan.role)
+        };
         let prompt = prompts::build(
-            PromptFile::for_role(plan.role),
+            file,
             &Harness {
+                story_writer: plan.story_writer,
                 agent: id,
                 task: info.task,
                 task_name: &start.task_name,
@@ -2083,9 +2166,85 @@ impl Agents {
         };
 
         watch.sent = true;
+        watch.claim += 1;
+        let claim = watch.claim;
         drop(reviews);
 
-        self.send_notice(NoticeKind::ReadyForReview, &orchestrator, name);
+        let ready = ReviewReady {
+            task,
+            orchestrator,
+            name,
+            claim,
+        };
+        let Some(hook) = lock(&self.on_ready).clone() else {
+            self.send_ready_notice(&ready);
+
+            return;
+        };
+
+        let for_hook = ready.clone();
+        let spawned = thread::Builder::new()
+            .name("review-ready".into())
+            .spawn(move || hook(for_hook));
+        if let Err(error) = spawned {
+            log::error!("cannot start the review check of task {}: {error}", task.0);
+            self.send_ready_notice(&ready);
+        }
+    }
+
+    /// Sets what happens when a task is ready for review.
+    pub(crate) fn on_ready(&self, hook: ReadyHook) {
+        *lock(&self.on_ready) = Some(hook);
+    }
+
+    /// Sends the notice when the claim is still the current one: no worker worked and the
+    /// orchestrator still rests.
+    pub(crate) fn announce_ready(&self, ready: &ReviewReady) {
+        let current = lock(&self.reviews)
+            .get(&ready.task)
+            .is_some_and(|watch| watch.holds(ready.claim));
+
+        if current {
+            self.send_ready_notice(ready);
+        }
+    }
+
+    /// Holds the notice back until the review story of `fingerprint` was written. False
+    /// when the claim is stale.
+    pub(crate) fn hold_review(&self, ready: &ReviewReady, fingerprint: u64) -> bool {
+        lock(&self.reviews)
+            .get_mut(&ready.task)
+            .is_some_and(|watch| watch.hold(ready.claim, fingerprint))
+    }
+
+    /// Takes the hold back, so the notice goes out now and not a second time later.
+    pub(crate) fn release_hold(&self, ready: &ReviewReady, fingerprint: u64) {
+        let mut reviews = lock(&self.reviews);
+        let Some(watch) = reviews.get_mut(&ready.task) else {
+            return;
+        };
+
+        if watch.claim == ready.claim && watch.story == StoryHold::Waiting(fingerprint) {
+            watch.sent = true;
+            watch.story = StoryHold::Asked(fingerprint);
+        }
+    }
+
+    /// The fingerprint the task's story was last asked for.
+    pub(crate) fn story_asked(&self, task: TaskId) -> Option<u64> {
+        match lock(&self.reviews).get(&task)?.story {
+            StoryHold::Waiting(fingerprint) | StoryHold::Asked(fingerprint) => Some(fingerprint),
+            StoryHold::NotAsked => None,
+        }
+    }
+
+    /// Sends the notice without a check.
+    pub(crate) fn send_ready_notice(&self, ready: &ReviewReady) {
+        self.send_notice(
+            NoticeKind::ReadyForReview,
+            &ready.orchestrator,
+            ready.name.clone(),
+        );
     }
 
     /// The running orchestrator and the task's name, when the task has workers and none
@@ -2434,6 +2593,7 @@ mod tests {
             skip_permissions: false,
             max_agents_per_task: 6,
             max_agents_total: 16,
+            story_writer: false,
         }
     }
 
@@ -2990,6 +3150,97 @@ mod tests {
         watch.worker_worked();
 
         assert!(!watch.sent);
+    }
+
+    fn waiting(fingerprint: u64) -> ReviewWatch {
+        ReviewWatch {
+            resting: true,
+            story: StoryHold::Waiting(fingerprint),
+            ..ReviewWatch::default()
+        }
+    }
+
+    #[test]
+    fn a_watch_that_waits_for_a_story_is_not_ready() {
+        assert!(!waiting(7).may_be_ready());
+    }
+
+    #[test]
+    fn an_orchestrator_that_works_turns_waiting_into_asked() {
+        let mut watch = waiting(7);
+
+        watch.orchestrator_changed(false, false);
+
+        assert_eq!(watch.story, StoryHold::Asked(7));
+    }
+
+    #[test]
+    fn an_orchestrator_that_keeps_resting_stays_waiting() {
+        let mut watch = waiting(7);
+
+        watch.orchestrator_changed(true, false);
+
+        assert_eq!(watch.story, StoryHold::Waiting(7));
+    }
+
+    #[test]
+    fn a_worker_working_turns_waiting_into_asked_and_clears_sent() {
+        let mut watch = ReviewWatch {
+            sent: true,
+            ..waiting(7)
+        };
+
+        watch.worker_worked();
+
+        assert_eq!(watch.story, StoryHold::Asked(7));
+        assert!(!watch.sent);
+    }
+
+    #[test]
+    fn a_watch_that_asked_for_a_story_is_ready_again_once_it_rests() {
+        let mut watch = waiting(7);
+        watch.orchestrator_changed(false, false);
+        watch.orchestrator_changed(true, false);
+
+        assert!(watch.may_be_ready());
+    }
+
+    fn claimed(claim: u64) -> ReviewWatch {
+        ReviewWatch {
+            resting: true,
+            sent: true,
+            claim,
+            ..ReviewWatch::default()
+        }
+    }
+
+    #[test]
+    fn a_current_claim_is_held() {
+        let mut watch = claimed(2);
+
+        assert!(watch.hold(2, 7));
+        assert_eq!(watch.story, StoryHold::Waiting(7));
+        assert!(!watch.sent);
+    }
+
+    #[test]
+    fn a_stale_claim_neither_announces_nor_holds() {
+        let mut watch = claimed(2);
+
+        assert!(!watch.holds(1));
+        assert!(!watch.hold(1, 7));
+        assert!(watch.sent);
+        assert_eq!(watch.story, StoryHold::NotAsked);
+    }
+
+    #[test]
+    fn a_claim_is_not_held_once_the_orchestrator_stopped_resting() {
+        let mut watch = claimed(2);
+        watch.orchestrator_changed(false, false);
+
+        assert!(!watch.holds(2));
+        assert!(!watch.hold(2, 7));
+        assert_eq!(watch.story, StoryHold::NotAsked);
     }
 
     #[test]
@@ -4227,6 +4478,7 @@ mod tests {
         let store = lock(&agents.store);
         let mut info = store
             .add_agent(&NewAgent {
+                story_writer: false,
                 project,
                 task: None,
                 role,

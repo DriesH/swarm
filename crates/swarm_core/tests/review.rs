@@ -75,6 +75,7 @@ fn register_worker(
     checkout: &WorkerCheckout,
 ) -> Result<AgentInfo, Error> {
     store.lock().expect("lock").add_agent(&NewAgent {
+        story_writer: false,
         project: checkout.project,
         task: Some(checkout.task),
         role: AgentRole::Worker,
@@ -586,6 +587,7 @@ fn a_name_two_agents_share_names_nobody() {
         let store = setup.store.lock().expect("lock");
         store
             .add_agent(&NewAgent {
+                story_writer: false,
                 project: setup.task.project,
                 task: Some(setup.task.id),
                 role: AgentRole::Orchestrator,

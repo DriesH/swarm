@@ -395,7 +395,7 @@ fn help_lists_every_command() {
     let text = String::from_utf8_lossy(&output.stdout);
     for command in [
         "spawn", "send", "ask", "report", "commit", "notify", "read", "wait", "merge", "agents",
-        "confirm", "pr", "plan", "tile", "mcp", "hook",
+        "confirm", "pr", "plan", "story", "tile", "mcp", "hook",
     ] {
         assert!(text.contains(command), "{command} is missing:\n{text}");
     }
@@ -452,6 +452,8 @@ fn the_mcp_server_lists_the_tools_of_the_role_over_stdio() {
             "commit",
             "read",
             "wait",
+            "story_post",
+            "story_schema",
             "tile_grow",
             "tile_shrink",
             "terminal_spawn",

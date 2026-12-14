@@ -1916,6 +1916,193 @@ fn text_lines(bytes: &[u8]) -> Option<Vec<String>> {
     Some(lines.into_iter().map(cut_line).collect())
 }
 
+/// One changed file of a commit range, for the story check. Nothing is capped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChangedLines {
+    /// Repo-relative, lossy UTF-8.
+    pub path: String,
+    pub change: FileChange,
+    /// Only a ref without lines can cover it: deleted, binary, submodule, mode-only, no
+    /// hunks, or empty at the tip.
+    pub whole_only: bool,
+    /// Inclusive new-side line ranges of added lines.
+    pub added: Vec<(u32, u32)>,
+    /// The new-side line that stands for each run of deleted lines that no added line
+    /// replaced.
+    pub deletions: Vec<u32>,
+}
+
+/// The files that differ between `base` and `tip`, as line ranges of the new side.
+pub fn changed_files(worktree: &Path, base: &str, tip: &str) -> Result<Vec<ChangedLines>, Error> {
+    let numstat = diff_command(
+        worktree,
+        (base, tip),
+        DiffScope::Committed,
+        None,
+        &["--numstat", "-z"],
+    )?;
+    let patch = diff_command(
+        worktree,
+        (base, tip),
+        DiffScope::Committed,
+        None,
+        &["-p", "-U0", "--full-index"],
+    )?;
+    let items = tracked_items(&numstat, &patch).ok_or_else(|| {
+        Error::Invalid("the diff of the task changed while it was read".to_owned())
+    })?;
+
+    let mut files = Vec::with_capacity(items.len());
+    for item in &items {
+        let Item::Tracked {
+            path,
+            blocks,
+            added,
+            ..
+        } = item
+        else {
+            continue;
+        };
+
+        let blocks = blocks.iter().map(|block| &patch[block.clone()]);
+
+        files.push(changed_lines(worktree, tip, path, blocks, added.is_none())?);
+    }
+
+    Ok(files)
+}
+
+/// Header lines of a patch block that end in a file mode.
+const GITLINK_HEADERS: [&[u8]; 5] = [
+    b"old mode ",
+    b"new mode ",
+    b"new file mode ",
+    b"deleted file mode ",
+    b"index ",
+];
+
+fn changed_lines<'a>(
+    worktree: &Path,
+    tip: &str,
+    path: &[u8],
+    blocks: impl Iterator<Item = &'a [u8]>,
+    binary: bool,
+) -> Result<ChangedLines, Error> {
+    let (mut created, mut removed, mut gitlink) = (false, false, false);
+    let mut hunks = Vec::new();
+
+    for block in blocks {
+        let mut in_hunks = false;
+
+        for line in block.split_inclusive(|byte| *byte == b'\n').skip(1) {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+
+            if line.starts_with(b"@@ ") {
+                in_hunks = true;
+                hunks.extend(parse_hunk_header(line));
+            } else if !in_hunks {
+                created |= line.starts_with(b"new file mode ");
+                removed |= line.starts_with(b"deleted file mode ");
+                gitlink |= GITLINK_HEADERS
+                    .iter()
+                    .any(|header| line.starts_with(header))
+                    && line.ends_with(b" 160000");
+            }
+        }
+    }
+
+    let change = match (created, removed) {
+        (true, false) => FileChange::Added,
+        (false, true) => FileChange::Deleted,
+        _ => FileChange::Modified,
+    };
+    let mut file = ChangedLines {
+        path: String::from_utf8_lossy(path).into_owned(),
+        change,
+        whole_only: binary || gitlink || change == FileChange::Deleted || hunks.is_empty(),
+        added: Vec::new(),
+        deletions: Vec::new(),
+    };
+    if file.whole_only {
+        return Ok(file);
+    }
+
+    let mut tip_lines = None;
+    for hunk in &hunks {
+        if hunk.new_lines > 0 {
+            file.added
+                .push((hunk.new_start, hunk.new_start + hunk.new_lines - 1));
+
+            continue;
+        }
+        if hunk.old_lines == 0 {
+            continue;
+        }
+
+        let lines = if let Some(lines) = tip_lines {
+            lines
+        } else {
+            let shape = blob_shape_of(worktree, tip, OsStr::from_bytes(path))?;
+            let lines = shape.map_or(0, |shape| shape.lines);
+            tip_lines = Some(lines);
+
+            lines
+        };
+        if lines == 0 {
+            file.whole_only = true;
+            file.deletions.clear();
+
+            break;
+        }
+
+        let before = hunk.new_start;
+        let anchor = if before < lines { before + 1 } else { before };
+        if !file.deletions.contains(&anchor) {
+            file.deletions.push(anchor);
+        }
+    }
+
+    Ok(file)
+}
+
+/// The size of a file at a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlobShape {
+    pub lines: u32,
+    pub binary: bool,
+}
+
+/// The shape of the file at `revision`. `None` when the path is not a file there.
+pub fn blob_shape(worktree: &Path, revision: &str, path: &str) -> Result<Option<BlobShape>, Error> {
+    blob_shape_of(worktree, revision, OsStr::new(path))
+}
+
+fn blob_shape_of(
+    worktree: &Path,
+    revision: &str,
+    path: &OsStr,
+) -> Result<Option<BlobShape>, Error> {
+    let mut spec = OsString::from(format!("{revision}:"));
+    spec.push(path);
+
+    let (_, blob) = execute(
+        worktree,
+        [OsStr::new("cat-file"), OsStr::new("blob"), &spec],
+    )?;
+    if !blob.success {
+        return Ok(None);
+    }
+
+    let bytes = &blob.raw;
+    let newlines = bytes.split(|byte| *byte == b'\n').count().saturating_sub(1);
+    let unfinished = !bytes.is_empty() && bytes.last() != Some(&b'\n');
+
+    Ok(Some(BlobShape {
+        lines: u32::try_from(newlines + usize::from(unfinished)).unwrap_or(u32::MAX),
+        binary: bytes[..bytes.len().min(DIFF_BINARY_SNIFF)].contains(&0),
+    }))
+}
+
 /// True when `ancestor` is `descendant` or reachable from it.
 pub fn is_ancestor(worktree: &Path, ancestor: &str, descendant: &str) -> Result<bool, Error> {
     let (arguments, output) = execute(
@@ -2707,5 +2894,242 @@ mod tests {
         let lines = within_seconds(move || working_file_lines(&worktree, Path::new("pipe")));
 
         assert_eq!(lines, None);
+    }
+
+    /// Commits `before`, then lets `change` edit the worktree and commits that.
+    fn changes_of(
+        name: &str,
+        before: &[(&str, &[u8])],
+        change: impl FnOnce(&Path),
+    ) -> Vec<ChangedLines> {
+        let folder = Folder::new(name);
+        let root = folder.0.as_path();
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        run(root, ["init", "-q"]).expect("init");
+        for (path, content) in before {
+            std::fs::write(root.join(path), content).expect("file");
+        }
+        run(root, ["add", "."]).expect("add");
+        run(
+            root,
+            identity.into_iter().chain(["commit", "-q", "-m", "first"]),
+        )
+        .expect("commit");
+        let base = commit_of(root, "HEAD").expect("base");
+
+        change(root);
+        run(root, ["add", "-A"]).expect("add");
+        run(
+            root,
+            identity.into_iter().chain(["commit", "-q", "-m", "second"]),
+        )
+        .expect("commit");
+        let tip = commit_of(root, "HEAD").expect("tip");
+
+        changed_files(root, &base, &tip).expect("changes")
+    }
+
+    fn edit(path: &'static str, content: &'static str) -> impl FnOnce(&Path) {
+        move |root| std::fs::write(root.join(path), content).expect("file")
+    }
+
+    #[test]
+    fn added_lines_are_ranges_of_the_new_side() {
+        let files = changes_of(
+            "story-added",
+            &[("a.txt", b"1\n2\n3\n")],
+            edit("a.txt", "1\n2\nx\ny\n3\n"),
+        );
+
+        assert_eq!(files[0].added, [(3, 4)]);
+        assert!(files[0].deletions.is_empty());
+        assert!(!files[0].whole_only);
+    }
+
+    #[test]
+    fn replaced_lines_need_no_deletion_anchor() {
+        let files = changes_of(
+            "story-replaced",
+            &[("a.txt", b"1\n2\n3\n")],
+            edit("a.txt", "1\nB\n3\n"),
+        );
+
+        assert_eq!(files[0].added, [(2, 2)]);
+        assert!(files[0].deletions.is_empty());
+    }
+
+    #[test]
+    fn a_deletion_in_the_middle_anchors_on_the_line_after() {
+        let files = changes_of(
+            "story-middle",
+            &[("a.txt", b"1\n2\n3\n4\n")],
+            edit("a.txt", "1\n3\n4\n"),
+        );
+
+        assert!(files[0].added.is_empty());
+        assert_eq!(files[0].deletions, [2]);
+    }
+
+    #[test]
+    fn a_deletion_at_the_start_anchors_on_line_one() {
+        let files = changes_of(
+            "story-start",
+            &[("a.txt", b"1\n2\n3\n")],
+            edit("a.txt", "2\n3\n"),
+        );
+
+        assert_eq!(files[0].deletions, [1]);
+    }
+
+    #[test]
+    fn a_deletion_at_the_end_anchors_on_the_last_line() {
+        let files = changes_of(
+            "story-end",
+            &[("a.txt", b"1\n2\n3\n")],
+            edit("a.txt", "1\n2\n"),
+        );
+
+        assert_eq!(files[0].deletions, [2]);
+    }
+
+    #[test]
+    fn a_deleted_file_can_only_be_covered_whole() {
+        let files = changes_of("story-deleted", &[("a.txt", b"1\n")], |root| {
+            std::fs::remove_file(root.join("a.txt")).expect("remove");
+        });
+
+        assert_eq!(files[0].change, FileChange::Deleted);
+        assert!(files[0].whole_only);
+    }
+
+    #[test]
+    fn a_binary_file_can_only_be_covered_whole() {
+        let files = changes_of("story-binary", &[("a.bin", b"\0\x01")], |root| {
+            std::fs::write(root.join("a.bin"), b"\0\x02\x03").expect("file");
+        });
+
+        assert!(files[0].whole_only);
+        assert!(files[0].added.is_empty());
+    }
+
+    #[test]
+    fn a_mode_change_can_only_be_covered_whole() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let files = changes_of("story-mode", &[("a.sh", b"1\n")], |root| {
+            std::fs::set_permissions(root.join("a.sh"), std::fs::Permissions::from_mode(0o755))
+                .expect("mode");
+        });
+
+        assert_eq!(files[0].change, FileChange::Modified);
+        assert!(files[0].whole_only);
+    }
+
+    #[test]
+    fn a_submodule_change_can_only_be_covered_whole() {
+        let folder = Folder::new("story-gitlink");
+        let root = folder.0.as_path();
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        run(root, ["init", "-q"]).expect("init");
+        std::fs::write(root.join("a.txt"), "1\n").expect("file");
+        run(root, ["add", "."]).expect("add");
+        run(
+            root,
+            identity.into_iter().chain(["commit", "-q", "-m", "first"]),
+        )
+        .expect("commit");
+        let base = commit_of(root, "HEAD").expect("base");
+        let cacheinfo = format!("160000,{base},vendor/lib");
+        run(
+            root,
+            ["update-index", "--add", "--cacheinfo", cacheinfo.as_str()],
+        )
+        .expect("gitlink");
+        run(
+            root,
+            identity.into_iter().chain(["commit", "-q", "-m", "second"]),
+        )
+        .expect("commit");
+        let tip = commit_of(root, "HEAD").expect("tip");
+
+        let files = changed_files(root, &base, &tip).expect("changes");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "vendor/lib");
+        assert!(files[0].whole_only);
+    }
+
+    #[test]
+    fn a_symlink_turned_into_a_file_is_one_changed_path() {
+        let files = changes_of("story-symlink", &[("a.txt", b"1\n2\n")], |root| {
+            std::fs::remove_file(root.join("a.txt")).expect("remove");
+            std::os::unix::fs::symlink("b", root.join("a.txt")).expect("link");
+        });
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a.txt");
+        assert_eq!(files[0].change, FileChange::Modified);
+    }
+
+    #[test]
+    fn a_path_with_spaces_and_quotes_is_found() {
+        let files = changes_of(
+            "story-quotes",
+            &[("a \"b\" c.txt", b"1\n")],
+            edit("a \"b\" c.txt", "1\n2\n"),
+        );
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].path, "a \"b\" c.txt");
+        assert_eq!(files[0].added, [(2, 2)]);
+    }
+
+    #[test]
+    fn a_new_file_adds_all_its_lines() {
+        let files = changes_of("story-new", &[("a.txt", b"1\n")], edit("b.txt", "1\n2\n"));
+
+        assert_eq!(files[0].change, FileChange::Added);
+        assert_eq!(files[0].added, [(1, 2)]);
+        assert!(!files[0].whole_only);
+    }
+
+    #[test]
+    fn a_file_emptied_to_no_lines_can_only_be_covered_whole() {
+        let files = changes_of("story-emptied", &[("a.txt", b"1\n2\n")], edit("a.txt", ""));
+
+        assert!(files[0].whole_only);
+        assert!(files[0].deletions.is_empty());
+    }
+
+    #[test]
+    fn blob_shape_counts_lines_and_spots_binary_files() {
+        let folder = Folder::new("blob-shape");
+        let root = folder.0.as_path();
+        let identity = ["-c", "user.name=Test", "-c", "user.email=test@example.com"];
+        run(root, ["init", "-q"]).expect("init");
+        std::fs::create_dir(root.join("dir")).expect("folder");
+        std::fs::write(root.join("dir/a.txt"), "1\n2").expect("file");
+        std::fs::write(root.join("b.bin"), b"\0").expect("file");
+        run(root, ["add", "."]).expect("add");
+        run(
+            root,
+            identity.into_iter().chain(["commit", "-q", "-m", "first"]),
+        )
+        .expect("commit");
+
+        let text = blob_shape(root, "HEAD", "dir/a.txt").expect("shape");
+        let binary = blob_shape(root, "HEAD", "b.bin").expect("shape");
+        let tree = blob_shape(root, "HEAD", "dir").expect("shape");
+        let missing = blob_shape(root, "HEAD", "none").expect("shape");
+
+        assert_eq!(
+            text,
+            Some(BlobShape {
+                lines: 2,
+                binary: false
+            })
+        );
+        assert_eq!(binary.map(|shape| shape.binary), Some(true));
+        assert_eq!((tree, missing), (None, None));
     }
 }

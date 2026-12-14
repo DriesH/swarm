@@ -345,6 +345,40 @@ const TOOLS: &[Tool] = &[
         },
     },
     Tool {
+        name: "story_start",
+        description: "Start the story writer, a worker that writes the review story of your task. Do it when a story message asks for it.",
+        audience: Audience::Only(&[Role::Orchestrator]),
+        schema: || schema(&[], &[]),
+        build: |_| Ok(Command::StoryStart),
+    },
+    Tool {
+        name: "story_post",
+        description: "Check a review story against the Merged diff at HEAD and keep it. A story that leaves a changed line out is refused, with one line for each problem. Post again after you fix them.",
+        audience: Audience::Only(&[Role::Orchestrator, Role::Worker]),
+        schema: || {
+            schema(
+                &[(
+                    "json",
+                    "string",
+                    "The story as JSON text; see story_schema.",
+                )],
+                &["json"],
+            )
+        },
+        build: |arguments| {
+            Ok(Command::StoryPost {
+                json: required(arguments, "json")?,
+            })
+        },
+    },
+    Tool {
+        name: "story_schema",
+        description: "The JSON Schema of a review story.",
+        audience: Audience::Only(&[Role::Orchestrator, Role::Worker]),
+        schema: || schema(&[], &[]),
+        build: |_| Ok(Command::StorySchema),
+    },
+    Tool {
         name: "tile_grow",
         description: "Make the tile of a worker large, so the user sees more of it. The layout decides, and it ignores the request for a tile the user minimized. No agent gets a message.",
         audience: Audience::Only(&[Role::Orchestrator, Role::Worker]),
@@ -1209,6 +1243,9 @@ mod tests {
                 "confirm",
                 "task_rename",
                 "pr_draft",
+                "story_start",
+                "story_post",
+                "story_schema",
                 "tile_grow",
                 "tile_shrink"
             ]
@@ -1228,6 +1265,8 @@ mod tests {
                 "commit",
                 "read",
                 "wait",
+                "story_post",
+                "story_schema",
                 "tile_grow",
                 "tile_shrink"
             ]
@@ -1542,7 +1581,7 @@ mod tests {
         assert_eq!(reply["result"]["resultType"], "complete");
         assert_eq!(
             reply["result"]["tools"].as_array().expect("tools").len(),
-            13
+            15
         );
     }
 

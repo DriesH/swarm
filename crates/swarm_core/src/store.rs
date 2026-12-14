@@ -325,6 +325,16 @@ const MIGRATIONS: &[&str] = &[
        AND lifecycle IN ('\"Resumable\"', '\"Stopped\"')",
     // How a task's branch was made decides whether a rename renames it.
     "ALTER TABLE tasks ADD COLUMN branch_source TEXT NOT NULL DEFAULT 'derived'",
+    // The review story of a task, checked at one commit against the Merged diff.
+    "CREATE TABLE stories (
+        task INTEGER PRIMARY KEY REFERENCES tasks(id),
+        commit_sha TEXT NOT NULL,
+        fingerprint INTEGER NOT NULL,
+        json TEXT NOT NULL,
+        agent INTEGER,
+        posted_at INTEGER NOT NULL
+    )",
+    "ALTER TABLE agents ADD COLUMN story_writer INTEGER NOT NULL DEFAULT 0",
 ];
 
 /// The hundredth merge is the one that makes the queen bee.
@@ -404,6 +414,8 @@ pub struct NewAgent<'a> {
     pub branch: &'a str,
     /// The ports a worker reserved; empty for the others.
     pub ports: &'a [u16],
+    /// A worker that writes the review story of its task.
+    pub story_writer: bool,
 }
 
 /// The most bytes of text one message, brief or report may hold.
@@ -438,6 +450,31 @@ pub struct StoredAgent {
     pub session_id: Option<String>,
     /// The agent itself reported the session, so a real conversation exists.
     pub session_confirmed: bool,
+    /// A worker that writes the review story of its task.
+    pub story_writer: bool,
+}
+
+/// A review story to keep.
+#[derive(Debug, Clone, Copy)]
+pub struct NewStory<'a> {
+    pub task: TaskId,
+    pub commit: &'a str,
+    /// The fingerprint of the Merged diff at `commit`.
+    pub fingerprint: u64,
+    pub json: &'a str,
+    pub agent: AgentId,
+}
+
+/// The review story of a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredStory {
+    pub task: TaskId,
+    pub commit: String,
+    pub fingerprint: u64,
+    pub json: String,
+    pub agent: Option<AgentId>,
+    /// Milliseconds since the Unix epoch.
+    pub posted_at: u64,
 }
 
 pub struct Store {
@@ -729,6 +766,10 @@ impl Store {
                 &format!("DELETE FROM review_marks WHERE task IN ({of_project})"),
                 params![project],
             )?;
+            store.connection.execute(
+                &format!("DELETE FROM stories WHERE task IN ({of_project})"),
+                params![project],
+            )?;
             // Merges stay: the count outlives the project, and no later task gets an id
             // of a deleted one.
             store
@@ -896,6 +937,61 @@ impl Store {
         Ok(changed > 0)
     }
 
+    /// Keeps the story as the task's only one.
+    pub fn set_story(&self, story: &NewStory<'_>) -> Result<(), Error> {
+        let fingerprint = i64::from_ne_bytes(story.fingerprint.to_ne_bytes());
+
+        self.connection.execute(
+            "INSERT OR REPLACE INTO stories
+                 (task, commit_sha, fingerprint, json, agent, posted_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                to_row(story.task.0)?,
+                story.commit,
+                fingerprint,
+                story.json,
+                to_row(story.agent.0)?,
+                now_millis(),
+            ],
+        )?;
+
+        Ok(())
+    }
+
+    /// The story of a task.
+    pub fn story(&self, task: TaskId) -> Result<Option<StoredStory>, Error> {
+        let stored = self
+            .connection
+            .query_row(
+                "SELECT commit_sha, fingerprint, json, agent, posted_at
+                 FROM stories WHERE task = ?1",
+                params![to_row(task.0)?],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<i64>>(3)?,
+                        row.get::<_, i64>(4)?,
+                    ))
+                },
+            )
+            .optional()?;
+
+        stored
+            .map(|(commit, fingerprint, json, agent, posted_at)| {
+                Ok(StoredStory {
+                    task,
+                    commit,
+                    fingerprint: u64::from_ne_bytes(fingerprint.to_ne_bytes()),
+                    json,
+                    agent: agent.map(|id| AgentId(id.unsigned_abs())),
+                    posted_at: from_row(posted_at)?,
+                })
+            })
+            .transpose()
+    }
+
     /// The viewed and folded marks of a task.
     pub fn review_marks(&self, task: TaskId) -> Result<Vec<ReviewMark>, Error> {
         let mut statement = self.connection.prepare(
@@ -1027,6 +1123,10 @@ impl Store {
             "DELETE FROM review_marks WHERE task = ?1",
             params![to_row(task.0)?],
         )?;
+        self.connection.execute(
+            "DELETE FROM stories WHERE task = ?1",
+            params![to_row(task.0)?],
+        )?;
 
         let mut changed = Vec::new();
         for mut agent in self.list_agents(task)? {
@@ -1062,6 +1162,10 @@ impl Store {
             "DELETE FROM review_marks WHERE task = ?1",
             params![to_row(id.0)?],
         )?;
+        self.connection.execute(
+            "DELETE FROM stories WHERE task = ?1",
+            params![to_row(id.0)?],
+        )?;
         self.connection
             .execute("DELETE FROM tasks WHERE id = ?1", params![to_row(id.0)?])?;
 
@@ -1092,8 +1196,8 @@ impl Store {
 
         self.connection.execute(
             "INSERT INTO agents (project, task, role, kind, model, session_id, status, lifecycle,
-                 created_at, name, worktree, branch, ports)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 created_at, name, worktree, branch, ports, story_writer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 to_row(agent.project.0)?,
                 task,
@@ -1108,6 +1212,7 @@ impl Store {
                 agent.worktree.to_string_lossy(),
                 agent.branch,
                 join_ports(agent.ports),
+                agent.story_writer,
             ],
         )?;
 
@@ -1348,6 +1453,23 @@ impl Store {
             sent_at: from_row(sent_at)?,
             delivered_at: delivered_at.map(from_row).transpose()?,
         })
+    }
+
+    /// The text of the first `Brief` message that `agent` got in `task`.
+    pub fn first_brief(&self, task: TaskId, agent: AgentId) -> Result<Option<String>, Error> {
+        Ok(self
+            .connection
+            .query_row(
+                "SELECT text FROM messages WHERE task = ?1 AND to_agent = ?2 AND kind = ?3
+                 ORDER BY id LIMIT 1",
+                params![
+                    to_row(task.0)?,
+                    to_row(agent.0)?,
+                    to_json(&MessageKind::Brief)?
+                ],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The newest `limit` messages of a task, or of the project's Start orchestrator
@@ -1808,7 +1930,7 @@ impl Store {
 
 const AGENT_COLUMNS: &str = "SELECT id, project, task, role, kind, model, session_id, terminal,
     status, message, lifecycle, revision, session_confirmed, name, worktree, branch,
-    created_at, ended_at, started_at FROM agents";
+    created_at, ended_at, started_at, story_writer FROM agents";
 
 fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgent> {
     let id: i64 = row.get(0)?;
@@ -1843,6 +1965,7 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgent> {
         },
         session_id: row.get(6)?,
         session_confirmed: row.get(12)?,
+        story_writer: row.get(19)?,
     })
 }
 
@@ -2304,6 +2427,7 @@ mod tests {
 
     fn new_agent(task: TaskId) -> NewAgent<'static> {
         NewAgent {
+            story_writer: false,
             project: ProjectId(1),
             task: Some(task),
             role: AgentRole::Orchestrator,
@@ -2315,6 +2439,25 @@ mod tests {
             branch: "swarm/fix-it",
             ports: &[],
         }
+    }
+
+    #[test]
+    fn a_story_writer_is_stored_as_one_and_other_agents_are_not() {
+        let (store, task) = store_with_task();
+        let writer = store
+            .add_agent(&NewAgent {
+                story_writer: true,
+                name: "story",
+                ..new_agent(task)
+            })
+            .expect("writer");
+        let other = store.add_agent(&new_agent(task)).expect("other");
+
+        let writer = store.agent(writer.id).expect("read").expect("writer");
+        let other = store.agent(other.id).expect("read").expect("other");
+
+        assert!(writer.story_writer);
+        assert!(!other.story_writer);
     }
 
     fn store_with_task() -> (Store, TaskId) {
@@ -3701,6 +3844,106 @@ mod tests {
         store.remove_project(project.id).expect("removed");
 
         assert_eq!(rows(&store, "review_marks"), 0);
+    }
+
+    #[test]
+    fn a_story_is_kept_and_read_back() {
+        let (store, task) = store_with_task();
+        let agent = store.add_agent(&new_agent(task)).expect("agent");
+
+        store
+            .set_story(&a_story(task, agent.id, "abc", u64::MAX, "{}"))
+            .expect("story");
+        let stored = store.story(task).expect("read").expect("story");
+
+        assert_eq!(
+            (
+                stored.commit.as_str(),
+                stored.fingerprint,
+                stored.json.as_str()
+            ),
+            ("abc", u64::MAX, "{}")
+        );
+        assert_eq!(stored.agent, Some(agent.id));
+    }
+
+    #[test]
+    fn a_task_without_a_story_has_none() {
+        let (store, task) = store_with_task();
+
+        assert_eq!(store.story(task).expect("read"), None);
+    }
+
+    #[test]
+    fn a_new_story_replaces_the_old_one() {
+        let (store, task) = store_with_task();
+        let agent = store.add_agent(&new_agent(task)).expect("agent");
+        store
+            .set_story(&a_story(task, agent.id, "one", 1, "{}"))
+            .expect("first");
+
+        store
+            .set_story(&a_story(task, agent.id, "two", 2, "[]"))
+            .expect("second");
+
+        assert_eq!(rows(&store, "stories"), 1);
+        assert_eq!(
+            store.story(task).expect("read").expect("story").commit,
+            "two"
+        );
+    }
+
+    #[test]
+    fn deleting_a_task_removes_its_story() {
+        let (store, task) = store_with_task();
+        store
+            .set_story(&a_story(task, AgentId(1), "one", 1, "{}"))
+            .expect("story");
+
+        store.delete_task(task).expect("deleted");
+
+        assert_eq!(rows(&store, "stories"), 0);
+    }
+
+    #[test]
+    fn closing_a_task_removes_its_story() {
+        let (store, task) = store_with_task();
+        let agent = store.add_agent(&new_agent(task)).expect("agent");
+        store
+            .set_story(&a_story(task, agent.id, "one", 1, "{}"))
+            .expect("story");
+
+        store.close_task(task).expect("close");
+
+        assert_eq!(rows(&store, "stories"), 0);
+    }
+
+    #[test]
+    fn removing_a_project_removes_the_stories_of_its_tasks() {
+        let (store, project, task) = project_with_a_closed_task();
+        store
+            .set_story(&a_story(task, AgentId(1), "one", 1, "{}"))
+            .expect("story");
+
+        store.remove_project(project.id).expect("removed");
+
+        assert_eq!(rows(&store, "stories"), 0);
+    }
+
+    fn a_story(
+        task: TaskId,
+        agent: AgentId,
+        commit: &'static str,
+        fingerprint: u64,
+        json: &'static str,
+    ) -> NewStory<'static> {
+        NewStory {
+            task,
+            commit,
+            fingerprint,
+            json,
+            agent,
+        }
     }
 
     #[test]

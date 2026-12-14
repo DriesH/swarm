@@ -94,6 +94,12 @@ pub enum Call {
     /// Grill agent: replaces the plan draft of the project with `text`. The user sees
     /// it at once. Returns nothing.
     PlanWrite { text: String },
+    /// Orchestrator: starts the story writer, a worker that writes the task's review story.
+    StoryStart,
+    /// Any agent of a task: checks a story against the Merged diff and keeps it.
+    StoryPost { json: String },
+    /// Any agent of a task: the JSON Schema of a story.
+    StorySchema,
     /// Claude Code agent: the rate limits from its status line input. Returns nothing.
     RateLimits { windows: Vec<UsageWindow> },
 
@@ -168,6 +174,9 @@ pub const HARNESS_CALLS: &[(&str, &str)] = &[
     ("confirm", "confirm"),
     ("pr_draft", "pr draft"),
     ("plan_write", "plan write"),
+    ("story_start", "story start"),
+    ("story_post", "story post"),
+    ("story_schema", "story schema"),
     ("tile_grow", "tile grow"),
     ("tile_shrink", "tile shrink"),
     ("task_create", "task create"),

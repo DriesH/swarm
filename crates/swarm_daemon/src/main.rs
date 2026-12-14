@@ -13,6 +13,7 @@ mod processes;
 mod pull_requests;
 mod recovery;
 mod stats;
+mod stories;
 mod task_files;
 mod tasks;
 #[cfg(test)]
@@ -238,6 +239,7 @@ fn run() -> Result<()> {
     });
 
     pull_requests::watch_approvals(&services);
+    stories::watch(&services);
 
     let calls = Arc::new(Calls::new(Arc::clone(&services)));
     thread::Builder::new()
