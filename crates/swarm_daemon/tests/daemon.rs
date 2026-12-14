@@ -6595,7 +6595,7 @@ fn comment_at(
         task: task.id,
         parent: None,
         source,
-        anchor: swarm_protocol::CommentAnchor {
+        anchor: swarm_protocol::CommentAnchor::Line(swarm_protocol::LineAnchor {
             worktree: task.worktree.clone(),
             path: PathBuf::from("api.txt"),
             side: swarm_protocol::DiffSide::New,
@@ -6603,7 +6603,7 @@ fn comment_at(
             text: text.to_owned(),
             before: None,
             after: None,
-        },
+        }),
         body: body.to_owned(),
     }
 }
@@ -6838,7 +6838,13 @@ fn merged_comments_wait_and_are_sent_together() {
         })
         .expect("reply");
     assert!(comment_messages(&reply).is_empty(), "the parent waits");
-    assert_eq!(changed(&reply)[0].anchor.text, "one");
+    assert_eq!(
+        changed(&reply)[0]
+            .anchor
+            .line()
+            .map(|line| line.text.as_str()),
+        Some("one")
+    );
     let reply_id = changed(&reply)[0].id;
 
     let events = client
@@ -7356,6 +7362,16 @@ impl Client {
             Event::TaskStory { call: CALL, story } => Some(story.clone()),
             _ => None,
         })
+    }
+
+    fn set_finding_dismissed(&mut self, task: TaskId, finding: &str, dismissed: bool) {
+        self.until_done(&Request::SetFindingDismissed {
+            call: CALL,
+            task,
+            finding: finding.to_owned(),
+            dismissed,
+        })
+        .expect("dismissal set");
     }
 
     fn set_story_mark(&mut self, task: TaskId, step: &str, digest: u64, reviewed: bool) {
@@ -13621,11 +13637,17 @@ fn an_empty_branch_prefix_in_the_settings_makes_a_bare_slug_branch() {
 
 /// A story with one step whose code is `src.txt` lines 1 to `last`.
 fn story_script(name: &str, last: u32) -> String {
+    story_script_with(name, last, "[]")
+}
+
+/// [`story_script`] with the JSON array of findings.
+fn story_script_with(name: &str, last: u32, findings: &str) -> String {
     format!(
         r#"  cat > "$OUT/{name}.json" <<'JSON'
 {{"title":"Work","overview":"What it does.","lanes":[{{"id":"app","label":"App"}}],
 "flows":[{{"id":"flow","title":"A flow","summary":"What happens.","steps":[{{"id":"step",
-"title":"A step","lane":"app","what":"It happens.","code":[{{"path":"src.txt","lines":[1,{last}]}}]}}]}}]}}
+"title":"A step","lane":"app","what":"It happens.","code":[{{"path":"src.txt","lines":[1,{last}]}}]}}]}}],
+"findings":{findings}}}
 JSON
   swarm story post "$OUT/{name}.json" > "$OUT/{name}.out" 2>&1
   echo $? > "$OUT/{name}.code"
@@ -13874,6 +13896,80 @@ fn a_story_mark_is_kept_and_cleared() {
         }]
     );
     assert_eq!(cleared, Vec::new());
+}
+
+const A_FINDING: &str = r#"[{"id":"risk","title":"A risk","body":"Look.","step":"step"}]"#;
+
+#[test]
+fn a_dismissed_finding_is_kept_and_cleared() {
+    let fixture = story_fixture(&story_script_with("good", 3, A_FINDING));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+
+    client.set_finding_dismissed(task.id, "risk", true);
+    let dismissed = client.task_story(task.id).expect("a story").dismissed;
+    client.set_finding_dismissed(task.id, "risk", false);
+    let cleared = client.task_story(task.id).expect("a story").dismissed;
+
+    assert_eq!(dismissed, ["risk"]);
+    assert!(cleared.is_empty());
+    let refused = client.until_done(&Request::SetFindingDismissed {
+        call: CALL,
+        task: task.id,
+        finding: "nope".to_owned(),
+        dismissed: true,
+    });
+    assert!(refused.is_err(), "the story has no such finding");
+}
+
+#[test]
+fn a_step_comment_waits_on_merged_and_goes_to_the_orchestrator() {
+    let fixture = story_fixture(&story_script_with("good", 3, A_FINDING));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    let comment = |source| swarm_protocol::NewComment {
+        task: task.id,
+        parent: None,
+        source,
+        anchor: swarm_protocol::CommentAnchor::Step(swarm_protocol::StepAnchor {
+            step: Some("step".to_owned()),
+            title: "A step".to_owned(),
+            code: vec![swarm_protocol::story::CodeRef {
+                path: "src.txt".to_owned(),
+                lines: Some([1, 3]),
+            }],
+            finding: Some("risk".to_owned()),
+        }),
+        body: "Check this.".to_owned(),
+    };
+
+    let added = client
+        .add_comment(comment(ReviewSource::Merged))
+        .expect("added");
+    assert!(comment_messages(&added).is_empty());
+    assert_eq!(changed(&added)[0].state, CommentState::Pending);
+    assert!(!changed(&added)[0].outdated);
+    assert!(client.add_comment(comment(ReviewSource::Live)).is_err());
+
+    let sent = client
+        .until_done(&Request::SendComments {
+            call: CALL,
+            task: task.id,
+        })
+        .expect("sent");
+
+    let messages = comment_messages(&sent);
+    assert_eq!(messages.len(), 1);
+    assert!(
+        messages[0]
+            .text
+            .contains("· step \"A step\"\n\"src.txt\":1-3\nCheck this."),
+        "{}",
+        messages[0].text
+    );
+    assert_eq!(changed(&sent)[0].state, CommentState::Sent);
 }
 
 #[test]

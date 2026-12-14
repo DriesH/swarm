@@ -26,7 +26,7 @@ pub use client::{
 pub use daemon_stop::{Host, Signal, StopError, System, stop_daemon};
 
 /// Bumped on every incompatible change; the daemon refuses other versions.
-pub const VERSION: u32 = 33;
+pub const VERSION: u32 = 34;
 
 /// The most messages [`Request::ListMessages`] returns.
 pub const MESSAGES_LISTED: usize = 500;
@@ -552,7 +552,7 @@ pub enum DiffSide {
 /// Where a comment sits: a line found by its text, not its number, so it follows the
 /// code while agents edit around it.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
-pub struct CommentAnchor {
+pub struct LineAnchor {
     /// The worktree of the [`FileDiff`] the comment was made on.
     pub worktree: PathBuf,
     /// Relative to `worktree`.
@@ -565,6 +565,47 @@ pub struct CommentAnchor {
     /// The lines just before and after, used to pick between equal lines.
     pub before: Option<String>,
     pub after: Option<String>,
+}
+
+/// What a review comment is about.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub enum CommentAnchor {
+    /// A line of the diff.
+    Line(LineAnchor),
+    /// A step of the task's review story, or the story itself.
+    Step(StepAnchor),
+}
+
+impl CommentAnchor {
+    /// The line anchor, `None` for a step anchor.
+    pub fn line(&self) -> Option<&LineAnchor> {
+        match self {
+            Self::Line(anchor) => Some(anchor),
+            Self::Step(_) => None,
+        }
+    }
+
+    /// The step anchor, `None` for a line anchor.
+    pub fn step(&self) -> Option<&StepAnchor> {
+        match self {
+            Self::Line(_) => None,
+            Self::Step(anchor) => Some(anchor),
+        }
+    }
+}
+
+/// A step of the review story, or the whole story when `step` is `None`.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StepAnchor {
+    /// The step's id; `None` for the story itself.
+    pub step: Option<String>,
+    /// The step's title, or the story's title.
+    pub title: String,
+    /// The code the comment is about: the finding's code when it has any, else the
+    /// step's code.
+    pub code: Vec<story::CodeRef>,
+    /// The finding this comment raises.
+    pub finding: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -710,6 +751,8 @@ pub struct StoryView {
     pub steps: Vec<StoryStepCode>,
     /// The steps the user marked reviewed, with the digest of their code at that time.
     pub marks: Vec<StoryMark>,
+    /// The findings the user marked as not an issue.
+    pub dismissed: Vec<String>,
 }
 
 /// The code of one story step.
@@ -1468,6 +1511,14 @@ pub enum Request {
         step: String,
         digest: u64,
         reviewed: bool,
+    },
+    /// Marks a story finding as not an issue, or clears the mark. Answered with
+    /// [`Event::Done`].
+    SetFindingDismissed {
+        call: CallId,
+        task: TaskId,
+        finding: String,
+        dismissed: bool,
     },
     /// The whole old and new text of one file of the diff, line by line, for syntax
     /// highlighting. Answered with [`Event::FileTexts`].

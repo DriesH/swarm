@@ -18,6 +18,20 @@ pub const STORY_FLOWS: usize = 30;
 /// The most steps of a flow.
 pub const STORY_STEPS_PER_FLOW: usize = 50;
 
+/// The longest title of the story, a step or a finding, in characters. A step comment
+/// carries the title, so a longer one could not be commented on.
+pub const STORY_TITLE_CHARS: usize = 200;
+
+/// The most code refs of a step or a finding.
+pub const STORY_CODE_REFS: usize = 50;
+
+/// The most path bytes of the code refs of one step or finding together, so that the
+/// escaped paths, the title and a longest body still fit in one comment message.
+pub const STORY_CODE_PATH_BYTES: usize = 6 << 10;
+
+/// The longest path of a code ref, in bytes.
+pub const STORY_PATH_BYTES: usize = 4096;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Story {
@@ -108,13 +122,26 @@ fn text(description: &str) -> Value {
     json!({ "type": "string", "description": description })
 }
 
+fn title(description: &str) -> Value {
+    json!({
+        "type": "string",
+        "minLength": 1,
+        "maxLength": STORY_TITLE_CHARS,
+        "description": description
+    })
+}
+
 fn code_ref_schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
         "required": ["path"],
         "properties": {
-            "path": text("A path in the repository, relative to its root."),
+            "path": {
+                "type": "string",
+                "maxLength": STORY_PATH_BYTES,
+                "description": "A path in the repository, relative to its root."
+            },
             "lines": {
                 "type": "array",
                 "description": "An inclusive line range on the new side. Leave it out for the whole file; deleted, binary and mode-only files need that.",
@@ -134,7 +161,7 @@ fn step_schema() -> Value {
         "required": ["id", "title", "lane", "what", "code"],
         "properties": {
             "id": text("The id of the step. Unique in the whole story."),
-            "title": text("What the step does, in a few words."),
+            "title": title("What the step does, in a few words. 1 to 200 characters."),
             "lane": text("The id of the lane the code runs in."),
             "depth": {
                 "type": "integer",
@@ -151,8 +178,9 @@ fn step_schema() -> Value {
             "code": {
                 "type": "array",
                 "minItems": 1,
+                "maxItems": STORY_CODE_REFS,
                 "items": code_ref_schema(),
-                "description": "The code of the step. At least one ref."
+                "description": "The code of the step. 1 to 50 refs; the paths together at most 6 KiB."
             },
             "tests": {
                 "type": "array",
@@ -186,7 +214,7 @@ pub fn story_schema() -> Value {
         "additionalProperties": false,
         "required": ["title", "overview", "lanes", "flows"],
         "properties": {
-            "title": text("The title of the story."),
+            "title": title("The title of the story. 1 to 200 characters."),
             "overview": text("Markdown: what the change does as a whole."),
             "lanes": {
                 "type": "array",
@@ -246,13 +274,14 @@ pub fn story_schema() -> Value {
                     "required": ["id", "title", "body"],
                     "properties": {
                         "id": text("The id of the finding. Unique in the story."),
-                        "title": text("The problem, in a few words."),
+                        "title": title("The problem, in a few words. 1 to 200 characters."),
                         "body": text("Markdown: the problem and why it matters."),
                         "step": text("The id of the step the finding belongs to."),
                         "code": {
                             "type": "array",
+                            "maxItems": STORY_CODE_REFS,
                             "items": code_ref_schema(),
-                            "description": "The code the finding points to."
+                            "description": "The code the finding points to. At most 50 refs; the paths together at most 6 KiB."
                         }
                     }
                 }

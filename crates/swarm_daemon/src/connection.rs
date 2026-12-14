@@ -315,7 +315,9 @@ fn handle(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Request) {
         | Request::SetReviewMarks { .. }
         | Request::CheckClose { .. }
         | Request::CloseTask { .. }) => handle_review(services, sink, request),
-        request @ (Request::TaskStory { .. } | Request::SetStoryMark { .. }) => {
+        request @ (Request::TaskStory { .. }
+        | Request::SetStoryMark { .. }
+        | Request::SetFindingDismissed { .. }) => {
             handle_story(services, sink, request);
         }
         request @ (Request::ListComments { .. }
@@ -1059,6 +1061,18 @@ fn handle_story(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Reque
         } => {
             run_slow(sink, "set-story-mark", call, move |sink| {
                 let saved = projects.set_story_mark(task, &step, digest, reviewed);
+
+                done_or_error(sink, call, saved.map_err(Into::into));
+            });
+        }
+        Request::SetFindingDismissed {
+            call,
+            task,
+            finding,
+            dismissed,
+        } => {
+            run_slow(sink, "set-finding-dismissed", call, move |sink| {
+                let saved = projects.set_finding_dismissed(task, &finding, dismissed);
 
                 done_or_error(sink, call, saved.map_err(Into::into));
             });

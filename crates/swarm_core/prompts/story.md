@@ -5,7 +5,7 @@ You are the story writer of this task. You write its review story: the changes t
 3. Find the entry points, such as a request, a job, a command or a user action. Make one flow per entry point.
 4. Follow the calls from each entry point. Make one step per change that a reader takes in at once, in call order. `depth` is the call depth.
 5. Pick the lanes: the parts of the repository the code runs in, at most 8, in the order they show.
-6. Write titles and `what` in plain words: what happens and why it matters, not the code again.
+6. Write titles and `what` in plain words: what happens and why it matters, not the code again. A title is 1 to 200 characters. A step or finding has at most 50 code refs, with paths of at most 6 KiB together.
 7. When a step's code calls another system, such as GitHub or an agent, say in its `what` what goes out and what comes back.
 8. Name the tests that cover each step.
 9. Put every changed line in a step, or its file in `other` with a short reason. Lock files and generated files go in `other`.

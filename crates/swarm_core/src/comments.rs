@@ -14,10 +14,13 @@ use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Condvar, Mutex, PoisonError};
 
+use swarm_protocol::story::{
+    CodeRef, STORY_CODE_PATH_BYTES, STORY_CODE_REFS, STORY_PATH_BYTES, STORY_TITLE_CHARS, Story,
+};
 use swarm_protocol::{
     AgentId, AgentInfo, AgentLifecycle, AgentRole, COMMENT_BYTES, CommentAnchor, CommentId,
-    CommentState, DIFF_LINE_BYTES, DiffSide, MessageInfo, MessageKind, NewComment, ProjectId,
-    ReviewComment, ReviewSource, TaskId, TaskInfo,
+    CommentState, DIFF_LINE_BYTES, DiffSide, LineAnchor, MessageInfo, MessageKind, NewComment,
+    ProjectId, ReviewComment, ReviewSource, StepAnchor, TaskId, TaskInfo,
 };
 
 use crate::store::{MAX_MESSAGE_BYTES, NewMessage, Store};
@@ -28,9 +31,6 @@ const ATTEMPTS: usize = 3;
 
 /// Room in a message for its count line.
 const HEADER_ROOM: usize = 128;
-
-/// The longest path a comment can point at, in bytes.
-const PATH_BYTES: usize = 4096;
 
 /// What a comment change wrote.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -237,6 +237,18 @@ impl Projects {
         self.anchored(&task, comments)
     }
 
+    /// The task's current story, `None` without one.
+    fn parsed_story(&self, task: TaskId) -> Result<Option<Story>, Error> {
+        let stored = lock(&self.store).story(task)?;
+
+        stored
+            .map(|stored| {
+                serde_json::from_str(&stored.json)
+                    .map_err(|error| invalid(format!("the stored story is invalid: {error}")))
+            })
+            .transpose()
+    }
+
     fn comment_task(&self, id: CommentId) -> Result<TaskId, Error> {
         lock(&self.store)
             .comment(id)?
@@ -273,7 +285,11 @@ impl Projects {
         let parent_state = parent.as_ref().map(|parent| parent.state);
         let (mut comment, send_now) = match (new.parent, parent) {
             (None, _) => {
-                check_anchor(&new.anchor, &task)?;
+                let story = match &new.anchor {
+                    CommentAnchor::Line(_) => None,
+                    CommentAnchor::Step(_) => self.parsed_story(new.task)?,
+                };
+                check_new_anchor(&new.anchor, new.source, &task, story.as_ref())?;
 
                 (new.clone(), new.source == ReviewSource::Live)
             }
@@ -306,10 +322,19 @@ impl Projects {
         }
 
         let orchestrator = live_orchestrator(&task)?;
-        let (line, outdated) = locate(&mut Files::new(&task), &comment.anchor, comment.source);
-        comment.anchor.line = line;
+        let story = match &comment.anchor {
+            CommentAnchor::Line(_) => None,
+            CommentAnchor::Step(_) => self.parsed_story(task.id)?,
+        };
+        let (line, outdated) = place(
+            &mut Files::new(&task),
+            &comment.anchor,
+            comment.source,
+            story.as_ref(),
+        );
+        move_to(&mut comment.anchor, line);
 
-        let to = Owners::new(&task).of(&comment.anchor);
+        let (who, to) = owners_of(&task, &Owners::new(&task), &comment.anchor);
         let mail = Mail {
             project: task.project,
             task: task.id,
@@ -317,7 +342,7 @@ impl Projects {
         };
 
         Ok(AddPlan {
-            send: Some((mail, owner_name(&task, to), to)),
+            send: Some((mail, who, to)),
             new: comment,
             outdated,
             parent: parent_state,
@@ -347,7 +372,7 @@ impl Projects {
 
             let comment = store.add_comment(&plan.new, CommentState::Pending)?;
             if plan.outdated {
-                store.set_comment_anchor(comment.id, comment.anchor.line, true)?;
+                store.set_comment_anchor(comment.id, line_of(&comment.anchor), true)?;
             }
 
             let Some((mail, who, to)) = &plan.send else {
@@ -398,13 +423,9 @@ impl Projects {
         let entries = comments
             .into_iter()
             .map(|comment| {
-                let to = owners.of(&comment.anchor);
+                let (who, to) = owners_of(&task, &owners, &comment.anchor);
 
-                Entry {
-                    who: owner_name(&task, to),
-                    comment,
-                    to,
-                }
+                Entry { comment, who, to }
             })
             .collect();
 
@@ -454,11 +475,25 @@ impl Projects {
         let mut files = Files::new(task);
         let mut changed = Vec::new();
 
-        for comment in &mut comments {
-            let (line, outdated) = locate(&mut files, &comment.anchor, comment.source);
+        let current = if comments
+            .iter()
+            .any(|comment| comment.anchor.step().is_some())
+        {
+            self.parsed_story(task.id)?
+        } else {
+            None
+        };
 
-            if line != comment.anchor.line || outdated != comment.outdated {
-                comment.anchor.line = line;
+        for comment in &mut comments {
+            let (line, outdated) = place(
+                &mut files,
+                &comment.anchor,
+                comment.source,
+                current.as_ref(),
+            );
+
+            if line != line_of(&comment.anchor) || outdated != comment.outdated {
+                move_to(&mut comment.anchor, line);
                 comment.outdated = outdated;
                 changed.push((comment.id, line, outdated));
             }
@@ -512,6 +547,31 @@ fn live_orchestrator(task: &TaskInfo) -> Result<&AgentInfo, Error> {
     }
 
     Ok(orchestrator)
+}
+
+/// The owners' names for the message, and the one worker the comment is for. Several
+/// owners, or none, leave it with the orchestrator.
+fn owners_of(
+    task: &TaskInfo,
+    owners: &Owners<'_>,
+    anchor: &CommentAnchor,
+) -> (String, Option<AgentId>) {
+    let ids = owners.of_anchor(anchor);
+
+    let who = if ids.is_empty() {
+        owner_name(task, None)
+    } else {
+        ids.iter()
+            .map(|id| owner_name(task, Some(*id)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let to = match ids.as_slice() {
+        [only] => Some(*only),
+        _ => None,
+    };
+
+    (who, to)
 }
 
 fn owner_name(task: &TaskInfo, owner: Option<AgentId>) -> String {
@@ -610,18 +670,81 @@ fn message_texts(blocks: &[String], batch: bool) -> Vec<(Range<usize>, String)> 
         .collect()
 }
 
-/// The anchor sits in the task worktree or a worker's own worktree, on a relative path
-/// inside it, and its texts are no longer than a diff line.
-fn check_anchor(anchor: &CommentAnchor, task: &TaskInfo) -> Result<(), Error> {
-    let own = task
-        .agents
+/// Checks a new comment's anchor. A step comment needs the story, which exists only on
+/// Merged.
+fn check_new_anchor(
+    anchor: &CommentAnchor,
+    source: ReviewSource,
+    task: &TaskInfo,
+    story: Option<&Story>,
+) -> Result<(), Error> {
+    match anchor {
+        CommentAnchor::Line(line) => check_anchor(line, task),
+        CommentAnchor::Step(step) => {
+            if source != ReviewSource::Merged {
+                return Err(invalid(
+                    "a step comment is made on Merged: the story exists only there",
+                ));
+            }
+
+            check_step(step, story)
+        }
+    }
+}
+
+fn has_step(story: &Story, id: &str) -> bool {
+    story
+        .flows
         .iter()
-        .any(|agent| agent.role == AgentRole::Worker && agent.worktree == anchor.worktree);
-    if anchor.worktree != task.worktree && !own {
-        return Err(invalid("the comment is not in a worktree of this task"));
+        .flat_map(|flow| &flow.steps)
+        .any(|found| found.id == id)
+}
+
+/// The step and finding are in the story, the title and the code refs are in bounds.
+pub(crate) fn check_step(anchor: &StepAnchor, story: Option<&Story>) -> Result<(), Error> {
+    let story = story.ok_or_else(|| invalid("the task has no review story"))?;
+
+    if let Some(step) = &anchor.step
+        && !has_step(story, step)
+    {
+        return Err(invalid(format!("the story has no step \"{step}\"")));
+    }
+    if let Some(finding) = &anchor.finding
+        && !story.findings.iter().any(|found| found.id == *finding)
+    {
+        return Err(invalid(format!("the story has no finding \"{finding}\"")));
     }
 
-    let mut names = anchor.path.components();
+    if !(1..=STORY_TITLE_CHARS).contains(&anchor.title.chars().count()) {
+        return Err(invalid(format!(
+            "the title is 1 to {STORY_TITLE_CHARS} characters"
+        )));
+    }
+
+    if anchor.code.len() > STORY_CODE_REFS {
+        return Err(invalid(format!(
+            "a comment has at most {STORY_CODE_REFS} code refs"
+        )));
+    }
+    let mut path_bytes = 0;
+    for code in &anchor.code {
+        check_path(Path::new(&code.path))?;
+        path_bytes += code.path.len();
+
+        if code.lines.is_some_and(|[from, to]| from < 1 || from > to) {
+            return Err(invalid("lines count from 1, and the range runs forward"));
+        }
+    }
+    if path_bytes > STORY_CODE_PATH_BYTES {
+        return Err(invalid("the code refs have too long paths"));
+    }
+
+    Ok(())
+}
+
+/// A relative path inside the worktree and not in `.git`.
+fn check_path(path: &Path) -> Result<(), Error> {
+    let mut names = path.components();
     let first = names.next();
     let relative = matches!(first, Some(Component::Normal(_)))
         && names.all(|component| matches!(component, Component::Normal(_)));
@@ -632,9 +755,25 @@ fn check_anchor(anchor: &CommentAnchor, task: &TaskInfo) -> Result<(), Error> {
         return Err(invalid("the path is inside .git"));
     }
 
-    if anchor.path.as_os_str().len() > PATH_BYTES {
+    if path.as_os_str().len() > STORY_PATH_BYTES {
         return Err(invalid("the path is too long"));
     }
+
+    Ok(())
+}
+
+/// The anchor sits in the task worktree or a worker's own worktree, on a relative path
+/// inside it, and its texts are no longer than a diff line.
+fn check_anchor(anchor: &LineAnchor, task: &TaskInfo) -> Result<(), Error> {
+    let own = task
+        .agents
+        .iter()
+        .any(|agent| agent.role == AgentRole::Worker && agent.worktree == anchor.worktree);
+    if anchor.worktree != task.worktree && !own {
+        return Err(invalid("the comment is not in a worktree of this task"));
+    }
+
+    check_path(&anchor.path)?;
 
     if anchor.line == 0 {
         return Err(invalid("lines count from 1"));
@@ -660,31 +799,66 @@ fn check_anchor(anchor: &CommentAnchor, task: &TaskInfo) -> Result<(), Error> {
 /// the quoted line show their control characters, and no body line can pass for a
 /// message header.
 fn block(comment: &ReviewComment, who: &str) -> String {
-    let anchor = &comment.anchor;
     let reply = comment
         .parent
         .map(|parent| format!(" reply to #{}", parent.0))
         .unwrap_or_default();
-    let side = match anchor.side {
-        DiffSide::Old => " (old)",
-        DiffSide::New => "",
-    };
+    let body = neutralize_headers(comment.body.trim_end());
 
-    format!(
-        "#{}{reply} for {who} · {}:{}{side}\n> {}\n{}",
-        comment.id.0,
-        quoted(&anchor.path),
-        anchor.line,
-        escape_controls(&anchor.text),
-        neutralize_headers(comment.body.trim_end()),
-    )
+    match &comment.anchor {
+        CommentAnchor::Line(anchor) => {
+            let side = match anchor.side {
+                DiffSide::Old => " (old)",
+                DiffSide::New => "",
+            };
+
+            format!(
+                "#{}{reply} for {who} · {}:{}{side}\n> {}\n{body}",
+                comment.id.0,
+                quoted(&anchor.path),
+                anchor.line,
+                escape_controls(&anchor.text),
+            )
+        }
+        CommentAnchor::Step(anchor) => {
+            let about = match anchor.step {
+                Some(_) => format!("step {}", quote(&anchor.title)),
+                None => "story".to_owned(),
+            };
+            let refs = anchor
+                .code
+                .iter()
+                .map(code_ref_text)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let refs = if refs.is_empty() {
+                String::new()
+            } else {
+                format!("{refs}\n")
+            };
+
+            format!("#{}{reply} for {who} · {about}\n{refs}{body}", comment.id.0)
+        }
+    }
+}
+
+fn code_ref_text(code: &CodeRef) -> String {
+    match code.lines {
+        Some([from, to]) => format!("{}:{from}-{to}", quote(&code.path)),
+        None => quote(&code.path),
+    }
 }
 
 /// The path in quotes, with control characters, quotes and backslashes escaped.
 fn quoted(path: &Path) -> String {
+    quote(&path.to_string_lossy())
+}
+
+/// The text in quotes, with control characters, quotes and backslashes escaped.
+fn quote(text: &str) -> String {
     let mut quoted = String::from("\"");
 
-    for character in path.to_string_lossy().chars() {
+    for character in text.chars() {
         if matches!(character, '"' | '\\') {
             quoted.push('\\');
         }
@@ -742,13 +916,44 @@ fn is_line_break(character: char) -> bool {
 
 /// The 1-based line that holds the anchor now, and whether the text is gone. A missing
 /// text keeps the line where it was.
-fn locate(files: &mut Files<'_>, anchor: &CommentAnchor, source: ReviewSource) -> (u32, bool) {
+fn locate(files: &mut Files<'_>, anchor: &LineAnchor, source: ReviewSource) -> (u32, bool) {
     match files
         .lines(anchor, source)
         .and_then(|lines| find_line(anchor, lines))
     {
         Some(line) => (line, false),
         None => (anchor.line, true),
+    }
+}
+
+/// The line number and outdated flag of an anchor now. A step comment has no line; it is
+/// outdated when its step is not in the current story.
+fn place(
+    files: &mut Files<'_>,
+    anchor: &CommentAnchor,
+    source: ReviewSource,
+    story: Option<&Story>,
+) -> (u32, bool) {
+    match anchor {
+        CommentAnchor::Line(line) => locate(files, line, source),
+        CommentAnchor::Step(step) => {
+            let gone = step
+                .step
+                .as_ref()
+                .is_some_and(|id| !story.is_some_and(|story| has_step(story, id)));
+
+            (0, gone)
+        }
+    }
+}
+
+fn line_of(anchor: &CommentAnchor) -> u32 {
+    anchor.line().map_or(0, |line| line.line)
+}
+
+fn move_to(anchor: &mut CommentAnchor, line: u32) {
+    if let CommentAnchor::Line(anchor) = anchor {
+        anchor.line = line;
     }
 }
 
@@ -769,18 +974,39 @@ impl<'a> Owners<'a> {
         }
     }
 
-    fn of(&self, anchor: &CommentAnchor) -> Option<AgentId> {
-        let owner = if anchor.worktree == self.task.worktree {
+    /// The owners of the anchor's files, each once, in the order the files come.
+    fn of_anchor(&self, anchor: &CommentAnchor) -> Vec<AgentId> {
+        let mut owners = Vec::new();
+
+        let found = match anchor {
+            CommentAnchor::Line(line) => vec![self.of(&line.worktree, &line.path)],
+            CommentAnchor::Step(step) => step
+                .code
+                .iter()
+                .map(|code| self.of(&self.task.worktree, Path::new(&code.path)))
+                .collect(),
+        };
+        for owner in found.into_iter().flatten() {
+            if !owners.contains(&owner) {
+                owners.push(owner);
+            }
+        }
+
+        owners
+    }
+
+    fn of(&self, worktree: &Path, path: &Path) -> Option<AgentId> {
+        let owner = if worktree == self.task.worktree {
             let trailers = self.trailers.get_or_init(|| self.attribution());
 
             trailers
-                .get(anchor.path.as_os_str().as_bytes())
+                .get(path.as_os_str().as_bytes())
                 .and_then(|name| self.names.get(name.as_str()).copied().flatten())
         } else {
             self.task
                 .agents
                 .iter()
-                .find(|agent| agent.worktree == anchor.worktree)
+                .find(|agent| agent.worktree == worktree)
                 .map(|agent| agent.id)
         };
 
@@ -827,7 +1053,7 @@ impl<'a> Files<'a> {
     }
 
     /// The lines of the commented side, or `None` when the file or worktree is gone.
-    fn lines(&mut self, anchor: &CommentAnchor, source: ReviewSource) -> Option<&[String]> {
+    fn lines(&mut self, anchor: &LineAnchor, source: ReviewSource) -> Option<&[String]> {
         let key = (
             anchor.worktree.clone(),
             anchor.path.clone(),
@@ -842,7 +1068,7 @@ impl<'a> Files<'a> {
         self.read.get(&key)?.as_deref()
     }
 
-    fn load(&mut self, anchor: &CommentAnchor, source: ReviewSource) -> Option<Vec<String>> {
+    fn load(&mut self, anchor: &LineAnchor, source: ReviewSource) -> Option<Vec<String>> {
         if !anchor.worktree.is_dir() {
             return None;
         }
@@ -889,7 +1115,7 @@ impl<'a> Files<'a> {
 
 /// The 1-based line that holds the anchored text: a line with the same neighbors wins,
 /// then the one nearest to where the comment was.
-fn find_line(anchor: &CommentAnchor, lines: &[String]) -> Option<u32> {
+fn find_line(anchor: &LineAnchor, lines: &[String]) -> Option<u32> {
     let stored = i64::from(anchor.line);
 
     let (index, _) = lines
@@ -913,8 +1139,8 @@ fn find_line(anchor: &CommentAnchor, lines: &[String]) -> Option<u32> {
 mod tests {
     use super::*;
 
-    fn anchor(line: u32, text: &str, before: Option<&str>, after: Option<&str>) -> CommentAnchor {
-        CommentAnchor {
+    fn anchor(line: u32, text: &str, before: Option<&str>, after: Option<&str>) -> LineAnchor {
+        LineAnchor {
             worktree: PathBuf::from("/w"),
             path: PathBuf::from("a.rs"),
             side: DiffSide::New,
@@ -971,9 +1197,9 @@ mod tests {
         let task = task_with_worktree("/w");
         let mut long = anchor(1, "x", None, None);
 
-        long.path = PathBuf::from("a".repeat(PATH_BYTES));
+        long.path = PathBuf::from("a".repeat(STORY_PATH_BYTES));
         assert!(check_anchor(&long, &task).is_ok());
-        long.path = PathBuf::from("a".repeat(PATH_BYTES + 1));
+        long.path = PathBuf::from("a".repeat(STORY_PATH_BYTES + 1));
         assert!(check_anchor(&long, &task).is_err());
     }
 
@@ -986,7 +1212,7 @@ mod tests {
             task: TaskId(1),
             parent: None,
             source: ReviewSource::Merged,
-            anchor,
+            anchor: CommentAnchor::Line(anchor),
             body: body.to_owned(),
             state: CommentState::Pending,
             to: None,
@@ -999,7 +1225,7 @@ mod tests {
 
     #[test]
     fn the_longest_comment_still_fits_in_a_message() {
-        let path = "\u{1}".repeat(PATH_BYTES);
+        let path = "\u{1}".repeat(STORY_PATH_BYTES);
         let text = "\u{1}".repeat(DIFF_LINE_BYTES);
         let body = "[swarm]\n".repeat(COMMENT_BYTES / 8);
 
@@ -1045,6 +1271,31 @@ mod tests {
         assert_eq!(
             message_texts(&blocks[2..], false),
             [(0..2, "c\n\nd".to_owned())]
+        );
+    }
+
+    #[test]
+    fn the_longest_step_comment_still_fits_in_a_message() {
+        let code = (0..STORY_CODE_REFS)
+            .map(|_| CodeRef {
+                path: "\u{1b}".repeat(STORY_CODE_PATH_BYTES / STORY_CODE_REFS),
+                lines: Some([u32::MAX, u32::MAX]),
+            })
+            .collect();
+        let mut longest = comment("a", "x", &"[swarm]\n".repeat(COMMENT_BYTES / 8));
+        longest.anchor = CommentAnchor::Step(StepAnchor {
+            step: Some("s".to_owned()),
+            title: "\u{1b}".repeat(STORY_TITLE_CHARS),
+            code,
+            finding: None,
+        });
+
+        let text = block(&longest, &"w".repeat(100));
+
+        assert!(
+            text.len() + HEADER_ROOM <= MAX_MESSAGE_BYTES,
+            "{}",
+            text.len()
         );
     }
 

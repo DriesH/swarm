@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 
-use swarm_protocol::story::{Step, Story};
-use swarm_protocol::{StoryMark, StoryStepCode, StoryView, TaskId};
+use swarm_protocol::story::{CodeRef, Finding, Step, Story};
+use swarm_protocol::{ReviewComment, StoryMark, StoryStepCode, StoryView, TaskId};
 
 /// Where the stories of the tasks stand against the daemon's copy.
 #[derive(Clone, Debug, Default)]
@@ -19,10 +19,11 @@ pub(crate) struct StorySync {
     /// The tasks whose last read failed. They read again when the story changes, a
     /// connection starts or Review opens.
     pub(crate) failed: HashSet<TaskId>,
-    /// Checks wanted but not sent yet, the latest per step, in the order they were made.
-    queued: HashMap<TaskId, Vec<PendingMark>>,
-    /// The check each task has on its way to the daemon. One save runs per task.
-    sending: HashMap<TaskId, PendingMark>,
+    /// Changes wanted but not sent yet, the latest per step or finding, in the order they
+    /// were made.
+    queued: HashMap<TaskId, Vec<PendingSave>>,
+    /// The change each task has on its way to the daemon. One save runs per task.
+    sending: HashMap<TaskId, PendingSave>,
 }
 
 /// A check the user made that the daemon may not hold yet.
@@ -47,17 +48,74 @@ impl PendingMark {
     }
 }
 
-impl StorySync {
-    /// Wants a check sent. It replaces an unsent check of the same step.
-    pub(crate) fn queue(&mut self, task: TaskId, mark: PendingMark) {
-        let queue = self.queued.entry(task).or_default();
+/// A finding the user marked as not an issue, or took back, that the daemon may not hold yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PendingDismissal {
+    pub(crate) finding: String,
+    pub(crate) dismissed: bool,
+}
 
-        queue.retain(|queued| queued.step != mark.step);
-        queue.push(mark);
+impl PendingDismissal {
+    /// Sets or clears the finding in the `dismissed` list.
+    pub(crate) fn apply(&self, dismissed: &mut Vec<String>) {
+        dismissed.retain(|id| *id != self.finding);
+
+        if self.dismissed {
+            dismissed.push(self.finding.clone());
+        }
+    }
+}
+
+/// A change of the user that the daemon may not hold yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingSave {
+    Mark(PendingMark),
+    Dismissal(PendingDismissal),
+}
+
+impl PendingSave {
+    /// Both change the same step's check, or the same finding's mark.
+    fn same_target(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Mark(a), Self::Mark(b)) => a.step == b.step,
+            (Self::Dismissal(a), Self::Dismissal(b)) => a.finding == b.finding,
+            _ => false,
+        }
     }
 
-    /// The next check to send, unless a save is running. It counts as sending from now on.
-    pub(crate) fn begin_save(&mut self, task: TaskId) -> Option<PendingMark> {
+    /// Puts the change on top of what the daemon sent.
+    pub(crate) fn apply(&self, marks: &mut Vec<StoryMark>, dismissed: &mut Vec<String>) {
+        match self {
+            Self::Mark(mark) => mark.apply(marks),
+            Self::Dismissal(dismissal) => dismissal.apply(dismissed),
+        }
+    }
+}
+
+impl From<PendingMark> for PendingSave {
+    fn from(mark: PendingMark) -> Self {
+        Self::Mark(mark)
+    }
+}
+
+impl From<PendingDismissal> for PendingSave {
+    fn from(dismissal: PendingDismissal) -> Self {
+        Self::Dismissal(dismissal)
+    }
+}
+
+impl StorySync {
+    /// Wants a change sent. It replaces an unsent change of the same step or finding.
+    pub(crate) fn queue(&mut self, task: TaskId, save: impl Into<PendingSave>) {
+        let save = save.into();
+        let queue = self.queued.entry(task).or_default();
+
+        queue.retain(|queued| !queued.same_target(&save));
+        queue.push(save);
+    }
+
+    /// The next change to send, unless a save is running. It counts as sending from now on.
+    pub(crate) fn begin_save(&mut self, task: TaskId) -> Option<PendingSave> {
         if self.sending.contains_key(&task) {
             return None;
         }
@@ -66,14 +124,14 @@ impl StorySync {
         if queue.is_empty() {
             return None;
         }
-        let mark = queue.remove(0);
+        let save = queue.remove(0);
 
-        self.sending.insert(task, mark.clone());
+        self.sending.insert(task, save.clone());
 
-        Some(mark)
+        Some(save)
     }
 
-    /// The running save ended. After a failure the unsent checks go too: the daemon's
+    /// The running save ended. After a failure the unsent changes go too: the daemon's
     /// copy is read again.
     pub(crate) fn end_save(&mut self, task: TaskId, failed: bool) {
         self.sending.remove(&task);
@@ -83,8 +141,8 @@ impl StorySync {
         }
     }
 
-    /// The checks the daemon may not hold yet, oldest first. A read result gets them on top.
-    pub(crate) fn pending(&self, task: TaskId) -> Vec<PendingMark> {
+    /// The changes the daemon may not hold yet, oldest first. A read result gets them on top.
+    pub(crate) fn pending(&self, task: TaskId) -> Vec<PendingSave> {
         let sending = self.sending.get(&task).cloned();
         let queued = self.queued.get(&task).into_iter().flatten().cloned();
 
@@ -108,6 +166,43 @@ pub(crate) struct StoryModel {
     pub(crate) steps: Vec<StepRef>,
     /// The index in `steps` of each flow's first step, and its step count.
     pub(crate) flows: Vec<FlowRange>,
+    /// The findings of each step, in step order: indexes into `story.findings`.
+    step_findings: Vec<Vec<usize>>,
+    /// The findings that name no step.
+    story_findings: Vec<usize>,
+    /// The new-side line ranges of the findings on each block of each step.
+    finding_lines: Vec<Vec<Vec<(u32, u32)>>>,
+    decisions: Decisions,
+}
+
+/// Where a finding stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FindingState {
+    ToDecide,
+    Raised,
+    Dismissed,
+}
+
+/// What the user decided about the findings: the ones marked as not an issue, and the
+/// ones a comment raised.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Decisions {
+    dismissed: HashSet<String>,
+    raised: HashSet<String>,
+}
+
+impl Decisions {
+    pub(crate) fn new(dismissed: &[String], comments: &[ReviewComment]) -> Self {
+        let raised = comments
+            .iter()
+            .filter_map(|comment| comment.anchor.step()?.finding.clone())
+            .collect();
+
+        Self {
+            dismissed: dismissed.iter().cloned().collect(),
+            raised,
+        }
+    }
 }
 
 /// Where a step sits in the story.
@@ -167,14 +262,41 @@ impl StoryModel {
             return Err("the story steps do not match the code of the steps".to_owned());
         }
 
+        let mut step_findings = vec![Vec::new(); steps.len()];
+        let mut story_findings = Vec::new();
+
+        for (index, finding) in story.findings.iter().enumerate() {
+            match &finding.step {
+                None => story_findings.push(index),
+                Some(id) => {
+                    if let Some(step) = view.steps.iter().position(|code| code.id == *id) {
+                        step_findings[step].push(index);
+                    }
+                }
+            }
+        }
+
         let mut model = Self {
             view,
             story,
             reviewed: Vec::new(),
             steps,
             flows,
+            step_findings,
+            story_findings,
+            finding_lines: Vec::new(),
+            decisions: Decisions::default(),
         };
         model.set_marks(marks);
+        model.finding_lines = (0..model.steps.len())
+            .map(|step| {
+                let blocks = model.code(step).map_or(0, |code| code.blocks.len());
+
+                (0..blocks)
+                    .map(|block| model.lines_of_findings(step, block))
+                    .collect()
+            })
+            .collect();
 
         Ok(model)
     }
@@ -254,11 +376,197 @@ impl StoryModel {
             at.step + 1,
             data.title,
         );
+        if let Some(findings) = self.finding_count(index) {
+            label.push_str(", ");
+            label.push_str(&findings);
+        }
         if open {
             label.push_str(", open");
         }
 
         label
+    }
+
+    /// "1 finding" or "3 findings" for a step; `None` without findings.
+    pub(crate) fn finding_count(&self, step: usize) -> Option<String> {
+        match self.findings_of(step).len() {
+            0 => None,
+            1 => Some("1 finding".to_owned()),
+            many => Some(format!("{many} findings")),
+        }
+    }
+
+    /// The findings of a step: indexes into `story.findings`.
+    pub(crate) fn findings_of(&self, step: usize) -> &[usize] {
+        self.step_findings.get(step).map_or(&[], Vec::as_slice)
+    }
+
+    /// The findings that name no step.
+    pub(crate) fn story_findings(&self) -> &[usize] {
+        &self.story_findings
+    }
+
+    pub(crate) fn finding(&self, index: usize) -> Option<&Finding> {
+        self.story.findings.get(index)
+    }
+
+    pub(crate) fn decisions(&self) -> &Decisions {
+        &self.decisions
+    }
+
+    pub(crate) fn set_decisions(&mut self, decisions: Decisions) {
+        self.decisions = decisions;
+    }
+
+    /// Raised wins over not an issue.
+    pub(crate) fn finding_state(&self, index: usize) -> FindingState {
+        let Some(finding) = self.finding(index) else {
+            return FindingState::ToDecide;
+        };
+
+        if self.decisions.raised.contains(&finding.id) {
+            FindingState::Raised
+        } else if self.decisions.dismissed.contains(&finding.id) {
+            FindingState::Dismissed
+        } else {
+            FindingState::ToDecide
+        }
+    }
+
+    /// Every finding in story order: those of the steps in step order, then the story's.
+    fn finding_order(&self) -> impl Iterator<Item = usize> + '_ {
+        self.step_findings
+            .iter()
+            .flatten()
+            .chain(self.story_findings())
+            .copied()
+    }
+
+    /// The findings that are neither raised nor dismissed, in story order.
+    pub(crate) fn to_decide(&self) -> Vec<usize> {
+        self.finding_order()
+            .filter(|index| self.finding_state(*index) == FindingState::ToDecide)
+            .collect()
+    }
+
+    /// The first finding to decide after `after`, wrapping round. `None` for `after`
+    /// starts at the first finding.
+    pub(crate) fn next_to_decide(&self, after: Option<usize>) -> Option<usize> {
+        let order: Vec<usize> = self.finding_order().collect();
+        let start = after
+            .and_then(|finding| order.iter().position(|index| *index == finding))
+            .map_or(0, |at| at + 1);
+
+        order[start..]
+            .iter()
+            .chain(&order[..start])
+            .copied()
+            .find(|index| self.finding_state(*index) == FindingState::ToDecide)
+    }
+
+    /// The last finding, in story order, on a step up to and including `step`.
+    pub(crate) fn last_finding_through(&self, step: usize) -> Option<usize> {
+        self.step_findings
+            .iter()
+            .take(step.saturating_add(1))
+            .flatten()
+            .next_back()
+            .copied()
+    }
+
+    /// The step a finding names, as an index into `steps`.
+    pub(crate) fn finding_step(&self, index: usize) -> Option<usize> {
+        self.step_findings
+            .iter()
+            .position(|findings| findings.contains(&index))
+    }
+
+    /// Where a finding is: "Step 2 · The flow", or "Story".
+    pub(crate) fn finding_place(&self, index: usize) -> String {
+        let Some(step) = self.finding_step(index) else {
+            return "Story".to_owned();
+        };
+        let Some(at) = self.steps.get(step) else {
+            return "Story".to_owned();
+        };
+        let flow = self
+            .story
+            .flows
+            .get(at.flow)
+            .map_or("", |flow| flow.title.as_str());
+
+        format!("Step {} \u{b7} {flow}", at.step + 1)
+    }
+
+    /// What a screen reader says for a finding's card.
+    pub(crate) fn finding_label(&self, index: usize) -> String {
+        let state = match self.finding_state(index) {
+            FindingState::ToDecide => "to decide",
+            FindingState::Raised => "raised",
+            FindingState::Dismissed => "not an issue",
+        };
+
+        format!("Finding, {state}")
+    }
+
+    /// What a screen reader says for a row of the To decide list. `place` counts from 0.
+    pub(crate) fn decide_label(&self, place: usize, total: usize, index: usize) -> String {
+        let title = self
+            .finding(index)
+            .map_or("", |finding| finding.title.as_str());
+
+        format!(
+            "Finding {} of {total}, {title}, {}, to decide",
+            place + 1,
+            self.finding_place(index),
+        )
+    }
+
+    /// "lines 12\u{2013}18" from the first ref of a finding that has lines; the path when
+    /// that ref is a whole file; `None` without refs.
+    pub(crate) fn finding_range(&self, index: usize) -> Option<String> {
+        let refs = &self.finding(index)?.code;
+        let with_lines = refs.iter().find_map(|code| code.lines);
+
+        if let Some([first, last]) = with_lines {
+            return Some(if first == last {
+                format!("line {first}")
+            } else {
+                format!("lines {first}\u{2013}{last}")
+            });
+        }
+
+        refs.first().map(|code| code.path.clone())
+    }
+
+    /// The new-side line ranges of the step's findings on a block: the refs with the
+    /// block's path. A ref without lines covers the whole block.
+    pub(crate) fn finding_lines(&self, step: usize, block: usize) -> &[(u32, u32)] {
+        self.finding_lines
+            .get(step)
+            .and_then(|blocks| blocks.get(block))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    fn lines_of_findings(&self, step: usize, block: usize) -> Vec<(u32, u32)> {
+        let Some(path) = self
+            .code(step)
+            .and_then(|code| code.blocks.get(block))
+            .map(|block| block.path.as_str())
+        else {
+            return Vec::new();
+        };
+
+        self.findings_of(step)
+            .iter()
+            .filter_map(|index| self.finding(*index))
+            .flat_map(|finding| &finding.code)
+            .filter(|code: &&CodeRef| code.path == path)
+            .map(|code| {
+                code.lines
+                    .map_or((1, u32::MAX), |[first, last]| (first, last))
+            })
+            .collect()
     }
 
     fn reviewed_word(&self, index: usize) -> &'static str {
@@ -500,7 +808,17 @@ mod tests {
                     reason: "Also here".to_owned(),
                 },
             ],
-            findings: Vec::new(),
+            findings: vec![
+                finding("s1", None, &[]),
+                finding("x3", Some("b2"), &[("b.rs", Some([6, 7]))]),
+                finding(
+                    "x1",
+                    Some("a1"),
+                    &[("a.rs", Some([12, 14])), ("c.rs", Some([1, 2]))],
+                ),
+                finding("x2", Some("a1"), &[("a.rs", None)]),
+                finding("s2", None, &[("d.rs", Some([5, 5]))]),
+            ],
         };
 
         Rc::new(StoryView {
@@ -517,7 +835,33 @@ mod tests {
                 code("b2", 5, true, "b.rs", Some((5, 8))),
             ],
             marks: Vec::new(),
+            dismissed: Vec::new(),
         })
+    }
+
+    fn finding(id: &str, step: Option<&str>, code: &[(&str, Option<[u32; 2]>)]) -> Finding {
+        Finding {
+            id: id.to_owned(),
+            title: format!("Title of {id}"),
+            body: String::new(),
+            step: step.map(str::to_owned),
+            code: code
+                .iter()
+                .map(|(path, lines)| CodeRef {
+                    path: (*path).to_owned(),
+                    lines: *lines,
+                })
+                .collect(),
+        }
+    }
+
+    fn decided(model: &mut StoryModel, dismissed: &[&str], raised: &[&str]) {
+        let strings = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+
+        model.set_decisions(Decisions {
+            dismissed: strings(dismissed),
+            raised: strings(raised),
+        });
     }
 
     fn model() -> StoryModel {
@@ -545,6 +889,17 @@ mod tests {
             step: step.to_owned(),
             digest: 1,
             reviewed,
+        }
+    }
+
+    fn save(step: &str, reviewed: bool) -> PendingSave {
+        pending(step, reviewed).into()
+    }
+
+    fn dismissal(finding: &str, dismissed: bool) -> PendingDismissal {
+        PendingDismissal {
+            finding: finding.to_owned(),
+            dismissed,
         }
     }
 
@@ -671,7 +1026,7 @@ mod tests {
     fn step_label_numbers_within_the_flow() {
         assert_eq!(
             model().step_label(4, false),
-            "Step 2 of 2, Title of b2, App, changed, not reviewed"
+            "Step 2 of 2, Title of b2, App, changed, not reviewed, 1 finding"
         );
     }
 
@@ -681,7 +1036,7 @@ mod tests {
 
         assert_eq!(
             model.step_label(0, true),
-            "Step 1 of 3, Title of a1, App, changed, reviewed, open"
+            "Step 1 of 3, Title of a1, App, changed, reviewed, 2 findings, open"
         );
         assert_eq!(
             model.step_label(2, false),
@@ -809,10 +1164,7 @@ mod tests {
         sync.queue(task, pending("a2", true));
         sync.queue(task, pending("a1", false));
 
-        assert_eq!(
-            sync.pending(task),
-            [pending("a2", true), pending("a1", false)]
-        );
+        assert_eq!(sync.pending(task), [save("a2", true), save("a1", false)]);
     }
 
     #[test]
@@ -827,9 +1179,9 @@ mod tests {
         sync.end_save(task, false);
         let second = sync.begin_save(task);
 
-        assert_eq!(first, Some(pending("a1", true)));
+        assert_eq!(first, Some(save("a1", true)));
         assert_eq!(blocked, None);
-        assert_eq!(second, Some(pending("a2", true)));
+        assert_eq!(second, Some(save("a2", true)));
     }
 
     #[test]
@@ -840,10 +1192,7 @@ mod tests {
         sync.begin_save(task);
         sync.queue(task, pending("a2", true));
 
-        assert_eq!(
-            sync.pending(task),
-            [pending("a1", true), pending("a2", true)]
-        );
+        assert_eq!(sync.pending(task), [save("a1", true), save("a2", true)]);
     }
 
     #[test]
@@ -870,5 +1219,238 @@ mod tests {
 
         assert!(reading);
         assert!(!sync.is_reading(task));
+    }
+
+    #[test]
+    fn findings_group_by_the_step_they_name() {
+        let model = model();
+
+        assert_eq!(model.findings_of(0), [2, 3]);
+        assert_eq!(model.findings_of(4), [1]);
+        assert!(model.findings_of(1).is_empty());
+    }
+
+    #[test]
+    fn findings_without_a_step_belong_to_the_story() {
+        assert_eq!(model().story_findings(), [0, 4]);
+    }
+
+    #[test]
+    fn a_finding_is_to_decide_until_raised_or_dismissed() {
+        let mut model = model();
+        decided(&mut model, &["x1"], &["x2"]);
+
+        assert_eq!(model.finding_state(2), FindingState::Dismissed);
+        assert_eq!(model.finding_state(3), FindingState::Raised);
+        assert_eq!(model.finding_state(1), FindingState::ToDecide);
+    }
+
+    #[test]
+    fn raised_wins_over_dismissed() {
+        let mut model = model();
+        decided(&mut model, &["x1"], &["x1"]);
+
+        assert_eq!(model.finding_state(2), FindingState::Raised);
+    }
+
+    #[test]
+    fn to_decide_lists_step_findings_in_step_order_then_story_findings() {
+        let mut model = model();
+        assert_eq!(model.to_decide(), [2, 3, 1, 0, 4]);
+
+        decided(&mut model, &["x2"], &["x3"]);
+
+        assert_eq!(model.to_decide(), [2, 0, 4]);
+    }
+
+    #[test]
+    fn next_to_decide_starts_at_the_first_without_a_place() {
+        assert_eq!(model().next_to_decide(None), Some(2));
+    }
+
+    #[test]
+    fn next_to_decide_goes_on_after_the_finding() {
+        let model = model();
+
+        assert_eq!(model.next_to_decide(Some(2)), Some(3));
+        assert_eq!(model.next_to_decide(Some(1)), Some(0));
+    }
+
+    #[test]
+    fn next_to_decide_wraps_round_and_skips_decided_findings() {
+        let mut model = model();
+        decided(&mut model, &["s2"], &["x3"]);
+
+        assert_eq!(model.next_to_decide(Some(0)), Some(2));
+    }
+
+    #[test]
+    fn next_to_decide_is_none_when_all_are_decided() {
+        let mut model = model();
+        decided(&mut model, &["s1", "x3", "x1", "x2", "s2"], &[]);
+
+        assert_eq!(model.next_to_decide(None), None);
+    }
+
+    #[test]
+    fn the_last_finding_through_a_step_is_the_last_one_up_to_it() {
+        let model = model();
+
+        assert_eq!(model.last_finding_through(0), Some(3));
+        assert_eq!(model.last_finding_through(3), Some(3));
+        assert_eq!(model.last_finding_through(4), Some(1));
+    }
+
+    #[test]
+    fn finding_lines_are_the_refs_on_the_path_of_the_block() {
+        let model = model();
+
+        assert_eq!(model.finding_lines(0, 0), [(12, 14), (1, u32::MAX)]);
+        assert_eq!(model.finding_lines(4, 0), [(6, 7)]);
+    }
+
+    #[test]
+    fn finding_lines_are_empty_for_a_step_without_findings() {
+        assert!(model().finding_lines(1, 0).is_empty());
+    }
+
+    #[test]
+    fn finding_lines_are_empty_for_a_missing_block() {
+        assert!(model().finding_lines(0, 5).is_empty());
+    }
+
+    #[test]
+    fn a_finding_range_names_the_lines_of_its_first_ref_that_has_lines() {
+        let model = model();
+
+        assert_eq!(
+            model.finding_range(2).as_deref(),
+            Some("lines 12\u{2013}14")
+        );
+        assert_eq!(model.finding_range(4).as_deref(), Some("line 5"));
+    }
+
+    #[test]
+    fn a_finding_range_is_the_path_for_a_whole_file_and_none_without_refs() {
+        let model = model();
+
+        assert_eq!(model.finding_range(3).as_deref(), Some("a.rs"));
+        assert_eq!(model.finding_range(0), None);
+    }
+
+    #[test]
+    fn a_finding_place_names_the_step_and_its_flow_or_the_story() {
+        let model = model();
+
+        assert_eq!(model.finding_place(2), "Step 1 \u{b7} A");
+        assert_eq!(model.finding_place(1), "Step 2 \u{b7} B");
+        assert_eq!(model.finding_place(0), "Story");
+    }
+
+    #[test]
+    fn a_finding_label_says_where_it_stands() {
+        let mut model = model();
+        decided(&mut model, &["x1"], &["x2"]);
+
+        assert_eq!(model.finding_label(1), "Finding, to decide");
+        assert_eq!(model.finding_label(3), "Finding, raised");
+        assert_eq!(model.finding_label(2), "Finding, not an issue");
+    }
+
+    #[test]
+    fn a_decide_label_counts_the_list_and_names_the_place() {
+        assert_eq!(
+            model().decide_label(1, 5, 3),
+            "Finding 2 of 5, Title of x2, Step 1 \u{b7} A, to decide"
+        );
+    }
+
+    #[test]
+    fn a_step_with_findings_counts_them_in_its_label() {
+        let model = model();
+
+        assert_eq!(model.finding_count(0).as_deref(), Some("2 findings"));
+        assert_eq!(model.finding_count(4).as_deref(), Some("1 finding"));
+        assert_eq!(model.finding_count(1), None);
+        assert_eq!(
+            model.step_label(4, true),
+            "Step 2 of 2, Title of b2, App, changed, not reviewed, 1 finding, open"
+        );
+    }
+
+    #[test]
+    fn a_comment_that_names_a_finding_raises_it() {
+        let comments = [comment_with(Some("x1")), comment_with(None)];
+
+        let decisions = Decisions::new(&["x2".to_owned()], &comments);
+
+        assert_eq!(decisions.raised, HashSet::from(["x1".to_owned()]));
+        assert_eq!(decisions.dismissed, HashSet::from(["x2".to_owned()]));
+    }
+
+    #[test]
+    fn a_dismissal_sets_and_clears_the_finding_in_the_list() {
+        let mut dismissed = vec!["x1".to_owned()];
+
+        dismissal("x2", true).apply(&mut dismissed);
+        let both = dismissed.clone();
+        dismissal("x1", false).apply(&mut dismissed);
+
+        assert_eq!(both, ["x1", "x2"]);
+        assert_eq!(dismissed, ["x2"]);
+    }
+
+    #[test]
+    fn a_queued_dismissal_replaces_an_unsent_one_of_the_same_finding() {
+        let mut sync = StorySync::default();
+        let task = TaskId(1);
+
+        sync.queue(task, dismissal("x1", true));
+        sync.queue(task, save("a1", true));
+        sync.queue(task, dismissal("x1", false));
+
+        assert_eq!(
+            sync.pending(task),
+            [save("a1", true), dismissal("x1", false).into()]
+        );
+    }
+
+    #[test]
+    fn a_mark_and_a_dismissal_share_one_save_at_a_time() {
+        let mut sync = StorySync::default();
+        let task = TaskId(1);
+        sync.queue(task, save("a1", true));
+        sync.queue(task, dismissal("x1", true));
+
+        let first = sync.begin_save(task);
+        let blocked = sync.begin_save(task);
+        sync.end_save(task, false);
+        let second = sync.begin_save(task);
+
+        assert_eq!(first, Some(save("a1", true)));
+        assert_eq!(blocked, None);
+        assert_eq!(second, Some(dismissal("x1", true).into()));
+    }
+
+    fn comment_with(finding: Option<&str>) -> ReviewComment {
+        ReviewComment {
+            id: swarm_protocol::CommentId(1),
+            task: TaskId(1),
+            parent: None,
+            source: swarm_protocol::ReviewSource::Merged,
+            anchor: swarm_protocol::CommentAnchor::Step(swarm_protocol::StepAnchor {
+                step: None,
+                title: String::new(),
+                code: Vec::new(),
+                finding: finding.map(str::to_owned),
+            }),
+            body: String::new(),
+            state: swarm_protocol::CommentState::Pending,
+            to: None,
+            outdated: false,
+            created_at: 0,
+            sent_at: None,
+            delivered_at: None,
+        }
     }
 }

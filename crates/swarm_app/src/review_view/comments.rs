@@ -9,8 +9,8 @@ use gpui::{
     Subscription, div, px,
 };
 use swarm_protocol::{
-    COMMENT_BYTES, CommentAnchor, CommentId, CommentState, DiffLineKind, DiffSide, NewComment,
-    ReviewComment, ReviewSource,
+    COMMENT_BYTES, CommentAnchor, CommentId, CommentState, DiffLineKind, DiffSide, LineAnchor,
+    NewComment, ReviewComment, ReviewSource, StepAnchor,
 };
 use swarm_ui::prelude::*;
 use swarm_ui::{TextArea, ThemeColors};
@@ -57,31 +57,85 @@ pub(super) struct Cursor {
     pub pos: LinePos,
 }
 
-type DraftKey = (TaskId, ReviewSource, FileKey, DiffSide, u32);
+/// Where an unsent comment was left: a line, or a step or the story with the finding it
+/// raises.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum DraftKey {
+    Line(TaskId, ReviewSource, FileKey, DiffSide, u32),
+    Step(TaskId, Option<String>, Option<String>),
+}
+
+impl DraftKey {
+    fn task(&self) -> TaskId {
+        match self {
+            Self::Line(task, ..) | Self::Step(task, ..) => *task,
+        }
+    }
+}
 
 /// Tells one comment box from another, even when its line moves.
 type BoxId = u64;
 
-/// The line a comment box is open on.
+/// The line, step or story a comment box is open on.
 struct Open {
     id: BoxId,
     task: TaskId,
     source: ReviewSource,
-    key: FileKey,
     anchor: CommentAnchor,
     daemon_task: swarm_protocol::TaskId,
     error: Option<SharedString>,
 }
 
+/// Where a comment is, for its header: its line, "step" or "story".
+fn place_label(anchor: &CommentAnchor) -> String {
+    match anchor {
+        CommentAnchor::Line(line) => format!("line {}", line.line),
+        CommentAnchor::Step(step) if step.step.is_some() => "step".to_owned(),
+        CommentAnchor::Step(_) => "story".to_owned(),
+    }
+}
+
+/// Where a comment is, for a screen reader: the file and line, the step by its title, or
+/// the story.
+fn place_words(anchor: &CommentAnchor, file: &str) -> String {
+    match anchor {
+        CommentAnchor::Line(line) => format!("{file} line {}", line.line),
+        CommentAnchor::Step(step) if step.step.is_some() => format!("step {}", step.title),
+        CommentAnchor::Step(_) => "the story".to_owned(),
+    }
+}
+
 impl Open {
+    fn line(&self) -> Option<&LineAnchor> {
+        self.anchor.line()
+    }
+
+    fn line_mut(&mut self) -> Option<&mut LineAnchor> {
+        match &mut self.anchor {
+            CommentAnchor::Line(line) => Some(line),
+            CommentAnchor::Step(_) => None,
+        }
+    }
+
+    /// The file of a line box.
+    fn key(&self) -> Option<FileKey> {
+        self.line()
+            .map(|line| (line.worktree.clone(), line.path.clone()))
+    }
+
     fn draft_key(&self) -> DraftKey {
-        (
-            self.task,
-            self.source,
-            self.key.clone(),
-            self.anchor.side,
-            self.anchor.line,
-        )
+        match &self.anchor {
+            CommentAnchor::Line(line) => DraftKey::Line(
+                self.task,
+                self.source,
+                (line.worktree.clone(), line.path.clone()),
+                line.side,
+                line.line,
+            ),
+            CommentAnchor::Step(step) => {
+                DraftKey::Step(self.task, step.step.clone(), step.finding.clone())
+            }
+        }
     }
 }
 
@@ -517,8 +571,13 @@ impl ReviewView {
     }
 
     #[cfg(test)]
+    pub(crate) fn composer_anchor(&self) -> Option<CommentAnchor> {
+        self.composer.open.as_ref().map(|open| open.anchor.clone())
+    }
+
+    #[cfg(test)]
     pub(crate) fn composer_line(&self) -> Option<u32> {
-        self.composer.open.as_ref().map(|open| open.anchor.line)
+        self.composer.open.as_ref()?.line().map(|line| line.line)
     }
 
     #[cfg(test)]
@@ -526,7 +585,7 @@ impl ReviewView {
         let input = self.input.as_ref()?;
         let file = input.diff.as_ref()?.files.get(pos.file as usize)?;
         let anchor = anchor_for(file, pos.hunk as usize, pos.line as usize, pos.side)?;
-        let key = (
+        let key = DraftKey::Line(
             input.task,
             input.source,
             (file.worktree.clone(), file.path.clone()),
@@ -559,28 +618,38 @@ impl ReviewView {
         self.open_counts.get(file).copied().unwrap_or(0)
     }
 
+    /// Where the box is open on Merged, which is where the story shows it.
+    pub(super) fn open_anchor(&self) -> Option<&CommentAnchor> {
+        let open = self.composer.open.as_ref()?;
+        let input = self.input.as_ref()?;
+
+        (open.task == input.task && open.source == ReviewSource::Merged).then_some(&open.anchor)
+    }
+
     /// Where the open comment box sits in the current diff: under its line, else at the
     /// top of its file card. `None` when its file is not in the diff.
     pub(super) fn composer_at(&self) -> Option<ComposerAt> {
         let open = self.composer.open.as_ref()?;
         let input = self.input.as_ref()?;
+        let anchor = open.line()?;
 
         if open.task != input.task || open.source != input.source {
             return None;
         }
 
         let diff = input.diff.as_ref()?;
+        let key = open.key()?;
         let file = diff
             .files
             .iter()
-            .position(|file| (file.worktree.clone(), file.path.clone()) == open.key)?;
+            .position(|file| (file.worktree.clone(), file.path.clone()) == key)?;
         let data = diff.files.get(file)?;
 
-        let under = find_line(data, open.anchor.side, open.anchor.line).filter(|(hunk, line)| {
+        let under = find_line(data, anchor.side, anchor.line).filter(|(hunk, line)| {
             data.hunks
                 .get(*hunk as usize)
                 .and_then(|hunk| hunk.lines.get(*line as usize))
-                .is_some_and(|found| found.text == open.anchor.text)
+                .is_some_and(|found| found.text == anchor.text)
         });
 
         Some(match under {
@@ -588,7 +657,7 @@ impl ReviewView {
                 file: u32::try_from(file).unwrap_or(u32::MAX),
                 hunk,
                 line,
-                side: open.anchor.side,
+                side: anchor.side,
             }),
             None => ComposerAt::Top { file },
         })
@@ -611,14 +680,18 @@ impl ReviewView {
         if open.task != input.task || open.source != input.source {
             return;
         }
+        let Some(key) = open.key() else {
+            return;
+        };
 
         let file = diff
             .files
             .iter()
-            .find(|file| (file.worktree.clone(), file.path.clone()) == open.key);
+            .find(|file| (file.worktree.clone(), file.path.clone()) == key);
+        let line = file.and_then(|file| refind_line(file, open.line()?));
 
-        if let Some(line) = file.and_then(|file| refind_line(file, &open.anchor)) {
-            open.anchor.line = line;
+        if let (Some(number), Some(anchor)) = (line, open.line_mut()) {
+            anchor.line = number;
         }
     }
 
@@ -781,6 +854,7 @@ impl ReviewView {
     /// selected file.
     pub(crate) fn comment_on_line(&mut self, cx: &mut Context<Self>) {
         if self.story_shows() {
+            self.story_comment_on_line(cx);
             return;
         }
 
@@ -811,36 +885,63 @@ impl ReviewView {
             return;
         };
 
+        self.open_box(CommentAnchor::Line(anchor), None, cx);
+        self.set_cursor(pos, cx);
+    }
+
+    /// Opens the comment box on a step of the story, or on the story itself when the anchor
+    /// has no step. A draft left there comes back, unless `text` fills the field.
+    pub(crate) fn open_step_composer(
+        &mut self,
+        anchor: StepAnchor,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_box(CommentAnchor::Step(anchor), text, cx);
+    }
+
+    /// Opens the one comment box on an anchor. The text of the box it replaces is kept as
+    /// a draft of its own place.
+    pub(super) fn open_box(
+        &mut self,
+        anchor: CommentAnchor,
+        text: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(input) = self.input.clone() else {
+            return;
+        };
+        let Some(diff) = input.diff.as_ref() else {
+            return;
+        };
+
         self.park_draft(cx);
 
-        let key: FileKey = (file.worktree.clone(), file.path.clone());
-        let draft_key = (
-            input.task,
-            input.source,
-            key.clone(),
-            anchor.side,
-            anchor.line,
-        );
-        let draft = self.composer.drafts.remove(&draft_key);
-
-        let open = Open {
-            id: draft
-                .as_ref()
-                .map_or_else(|| self.composer.new_id(), |draft| draft.id),
+        let source = match anchor {
+            CommentAnchor::Line(_) => input.source,
+            CommentAnchor::Step(_) => ReviewSource::Merged,
+        };
+        let mut open = Open {
+            id: 0,
             task: input.task,
-            source: input.source,
-            key,
+            source,
             anchor,
             daemon_task: diff.task,
-            error: draft.as_ref().and_then(|draft| draft.error.clone()),
+            error: None,
         };
-        let text = draft.map(|draft| draft.text).unwrap_or_default();
+        let draft = self.composer.drafts.remove(&open.draft_key());
+
+        open.id = draft
+            .as_ref()
+            .map_or_else(|| self.composer.new_id(), |draft| draft.id);
+        open.error = draft.as_ref().and_then(|draft| draft.error.clone());
+
+        let text = draft.map(|draft| draft.text).or(text).unwrap_or_default();
 
         self.composer
             .input
             .update(cx, |area, cx| area.set_text(text, cx));
         self.composer.open = Some(open);
-        self.set_cursor(pos, cx);
         self.focus_composer = true;
 
         self.after_card_change();
@@ -852,6 +953,7 @@ impl ReviewView {
         if let Some(row) = composer_row {
             self.reveal_row(row);
         }
+        self.story_reveal_composer();
 
         cx.notify();
     }
@@ -1033,7 +1135,7 @@ impl ReviewView {
 
     /// Forgets the draft and the box of a task that closed.
     pub(crate) fn forget_task_comments(&mut self, task: TaskId, cx: &mut Context<Self>) {
-        self.composer.drafts.retain(|key, _| key.0 != task);
+        self.composer.drafts.retain(|key, _| key.task() != task);
 
         if self
             .composer
@@ -1153,13 +1255,13 @@ impl ReviewView {
     /// after them, else the one before, else the diff.
     fn leave_thread(&self, id: CommentId, window: &mut Window, cx: &mut App) {
         let Some(reply) = self.reply_boxes.get(&id) else {
-            window.focus(&self.body_focus, cx);
+            window.focus(self.body_focus(), cx);
             return;
         };
         let own = [&reply.action, &reply.button, &reply.send, &reply.cancel];
         let owns = |window: &Window| own.iter().any(|handle| handle.is_focused(window));
         let settled = |window: &Window, cx: &App| {
-            !owns(window) && self.body_focus.contains_focused(window, cx)
+            !owns(window) && self.body_focus().contains_focused(window, cx)
         };
 
         window.focus(&reply.cancel, cx);
@@ -1178,7 +1280,7 @@ impl ReviewView {
             }
         }
 
-        window.focus(&self.body_focus, cx);
+        window.focus(self.body_focus(), cx);
     }
 
     /// Sends the text of a thread's reply field as a reply.
@@ -1268,28 +1370,48 @@ impl ReviewView {
         let Some(placed) = self.threads.get(thread).copied() else {
             return div().into_any_element();
         };
-        let Some(input) = self.input.clone() else {
-            return div().into_any_element();
-        };
-        let Some(root) = input.comments.get(placed.root).cloned() else {
-            return div().into_any_element();
-        };
         let name = self
             .infos
             .get(placed.file)
             .map_or_else(SharedString::default, |info| info.name.clone());
+        let card = self.thread_card(
+            placed.root,
+            (&name, placed.place == Place::Top),
+            index,
+            colors,
+            cx,
+        );
+
+        self.indented(placed.side, card)
+    }
+
+    /// A thread: its root comment, the replies and the buttons, or one row when it is
+    /// resolved and folded. `root` is an index into the comments of the input; `name` is
+    /// the file of a line comment, and `at_top` shows the line's text as a quote.
+    pub(super) fn thread_card(
+        &mut self,
+        root: usize,
+        (name, at_top): (&SharedString, bool),
+        index: usize,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(input) = self.input.clone() else {
+            return div().into_any_element();
+        };
+        let Some(root) = input.comments.get(root).cloned() else {
+            return div().into_any_element();
+        };
         let now = input.fixed_now.unwrap_or_else(system_now);
         let folded = root.state == CommentState::Resolved && !self.unfolded.contains(&root.id);
 
-        let card = if folded {
+        if folded {
             let focus = self.reply_box(root.id, cx).folded.clone();
 
-            Self::folded_thread(&root, &focus, &name, index, colors, cx)
+            Self::folded_thread(&root, &focus, name, index, colors, cx)
         } else {
-            self.open_thread(&root, placed.place == Place::Top, &name, now, colors, cx)
-        };
-
-        self.indented(placed.side, card)
+            self.open_thread(&root, at_top, name, now, colors, cx)
+        }
     }
 
     fn folded_thread(
@@ -1310,8 +1432,8 @@ impl ReviewView {
             .debug_selector(|| format!("comment-folded-{}", root.id.0))
             .role(Role::Button)
             .aria_label(format!(
-                "Resolved comment on {name} line {}: {}",
-                root.anchor.line,
+                "Resolved comment on {}: {}",
+                place_words(&root.anchor, name),
                 first_words(&root.body)
             ))
             .aria_expanded(false)
@@ -1409,7 +1531,7 @@ impl ReviewView {
                     .weight(FontWeight::SEMIBOLD),
             )
             .child(
-                Label::new(format!("line {}", root.anchor.line))
+                Label::new(place_label(&root.anchor))
                     .size(LabelSize::Small)
                     .color(Color::Faint),
             )
@@ -1457,11 +1579,13 @@ impl ReviewView {
                 .min_w_0()
                 .flex()
                 .child(
-                    Label::new(super::display_text(&root.anchor.text))
-                        .mono()
-                        .size(LabelSize::XSmall)
-                        .color(Color::Faint)
-                        .truncate(),
+                    Label::new(super::display_text(
+                        root.anchor.line().map_or("", |anchor| anchor.text.as_str()),
+                    ))
+                    .mono()
+                    .size(LabelSize::XSmall)
+                    .color(Color::Faint)
+                    .truncate(),
                 )
         });
 
@@ -1591,12 +1715,21 @@ impl ReviewView {
             .child(div().flex_1())
             .child(action);
 
-        let label = format!(
-            "Comment by You on {name} line {}, {}{}",
-            root.anchor.line,
-            state_word(root),
-            if root.outdated { ", outdated" } else { "" }
-        );
+        let outdated = if root.outdated { ", outdated" } else { "" };
+        let label = if root.anchor.step().is_some() {
+            format!(
+                "{} comment on {}: {}{outdated}",
+                state_word(root),
+                place_words(&root.anchor, name),
+                first_words(&root.body)
+            )
+        } else {
+            format!(
+                "Comment by You on {}, {}{outdated}",
+                place_words(&root.anchor, name),
+                state_word(root),
+            )
+        };
 
         v_flex()
             .id(("comment-thread", numeric))
@@ -1638,35 +1771,65 @@ impl ReviewView {
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let outdated = matches!(self.composer_at(), Some(ComposerAt::Top { .. }));
+        let side = self
+            .composer
+            .open
+            .as_ref()
+            .and_then(Open::line)
+            .map_or(DiffSide::New, |line| line.side);
+        let card = self.composer_card(true, colors, cx);
+
+        self.indented(side, card)
+    }
+
+    /// The comment box: its field, and Cancel and Add comment. `in_files` is set for a
+    /// box that Files draws: only there a box can sit outdated at the top of its file.
+    pub(super) fn composer_card(
+        &mut self,
+        in_files: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let outdated = in_files && matches!(self.composer_at(), Some(ComposerAt::Top { .. }));
         let sending = self.composer.is_sending();
         let Some(open) = self.composer.open.as_ref() else {
             return div().into_any_element();
         };
         let open_source = open.source;
-        let side = open.anchor.side;
         let error = open.error.clone();
-        let line_number = open.anchor.line;
-        let quoted = outdated.then(|| super::display_text(&open.anchor.text));
-        let file_name = open
-            .key
-            .1
-            .file_name()
-            .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let (label, quoted, line_number) = match &open.anchor {
+            CommentAnchor::Line(line) => {
+                let file_name = line
+                    .path
+                    .file_name()
+                    .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+
+                (
+                    format!(
+                        "New comment on {file_name} line {}{}",
+                        line.line,
+                        if outdated { ", outdated" } else { "" }
+                    ),
+                    outdated.then(|| super::display_text(&line.text)),
+                    line.line,
+                )
+            }
+            CommentAnchor::Step(step) if step.step.is_some() => {
+                (format!("New comment on step {}", step.title), None, 0)
+            }
+            CommentAnchor::Step(_) => ("New comment on the story".to_owned(), None, 0),
+        };
         let empty = self.composer.input.read(cx).text().trim().is_empty();
         let (line, raised) = (colors.line, colors.raised);
         let view = cx.entity();
         let submit_view = view.clone();
 
-        let card = v_flex()
+        v_flex()
             .id("comment-composer")
             .debug_selector(|| "comment-composer".to_owned())
             .key_context(COMPOSER_CONTEXT)
             .role(Role::Group)
-            .aria_label(format!(
-                "New comment on {file_name} line {line_number}{}",
-                if outdated { ", outdated" } else { "" }
-            ))
+            .aria_label(label)
             .w_full()
             .min_w_0()
             .gap(px(8.))
@@ -1730,9 +1893,7 @@ impl ReviewView {
                             }),
                     ),
             )
-            .into_any_element();
-
-        self.indented(side, card)
+            .into_any_element()
     }
 }
 
@@ -1740,7 +1901,7 @@ impl ReviewView {
 mod tests {
     use std::path::PathBuf;
 
-    use swarm_protocol::{CommentAnchor, DiffSide, TaskId};
+    use swarm_protocol::{CommentAnchor, DiffSide, LineAnchor, TaskId};
 
     use super::*;
 
@@ -1750,7 +1911,7 @@ mod tests {
             task: TaskId(1),
             parent: None,
             source: ReviewSource::Live,
-            anchor: CommentAnchor {
+            anchor: CommentAnchor::Line(LineAnchor {
                 worktree: PathBuf::from("/wt"),
                 path: PathBuf::from("a.rs"),
                 side: DiffSide::New,
@@ -1758,7 +1919,7 @@ mod tests {
                 text: String::new(),
                 before: None,
                 after: None,
-            },
+            }),
             body: "Rename it".to_owned(),
             state,
             to: None,

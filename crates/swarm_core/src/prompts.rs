@@ -771,6 +771,12 @@ mod tests {
     }
 
     #[test]
+    fn the_orchestrator_knows_comments_can_be_on_a_step_or_the_story() {
+        assert!(ORCHESTRATOR.contains("on a step or the story"));
+        assert!(ORCHESTRATOR.contains("names the workers that own the code"));
+    }
+
+    #[test]
     fn the_orchestrator_drafts_the_pull_request_from_the_diff_and_sends_it_back() {
         assert!(ORCHESTRATOR.contains("git diff <base>...HEAD"));
         assert!(ORCHESTRATOR.contains("swarm pr draft --title"));

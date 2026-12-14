@@ -6,7 +6,10 @@ use std::collections::{HashMap, HashSet};
 
 use std::path::Path;
 
-use swarm_protocol::story::{STORY_BYTES, STORY_FLOWS, STORY_LANES, STORY_STEPS_PER_FLOW, Story};
+use swarm_protocol::story::{
+    CodeRef, STORY_BYTES, STORY_CODE_PATH_BYTES, STORY_CODE_REFS, STORY_FLOWS, STORY_LANES,
+    STORY_PATH_BYTES, STORY_STEPS_PER_FLOW, STORY_TITLE_CHARS, Story,
+};
 use swarm_protocol::{
     DiffHunk, DiffLine, DiffLineKind, FileChange, FileDiff, STORY_BLOCK_ROWS, StoryBlock,
 };
@@ -161,6 +164,50 @@ fn limits(story: &Story, problems: &mut Vec<String>) {
                 flow.id
             ));
         }
+    }
+
+    title_limit(&story.title, "the story", problems);
+    for step in story.flows.iter().flat_map(|flow| &flow.steps) {
+        let place = format!("step {}", step.id);
+
+        title_limit(&step.title, &place, problems);
+        code_limits(&step.code, &place, problems);
+    }
+    for finding in &story.findings {
+        let place = format!("finding {}", finding.id);
+
+        title_limit(&finding.title, &place, problems);
+        code_limits(&finding.code, &place, problems);
+    }
+}
+
+fn title_limit(title: &str, place: &str, problems: &mut Vec<String>) {
+    if !(1..=STORY_TITLE_CHARS).contains(&title.chars().count()) {
+        problems.push(format!(
+            "bad title: the title of {place} must be 1 to {STORY_TITLE_CHARS} characters"
+        ));
+    }
+}
+
+fn code_limits(code: &[CodeRef], place: &str, problems: &mut Vec<String>) {
+    if code.len() > STORY_CODE_REFS {
+        problems.push(format!(
+            "too many code refs: {} in {place}, the limit is {STORY_CODE_REFS}",
+            code.len()
+        ));
+    }
+
+    if code.iter().any(|found| found.path.len() > STORY_PATH_BYTES) {
+        problems.push(format!(
+            "path too long: a path in {place} is over {STORY_PATH_BYTES} bytes"
+        ));
+    }
+
+    let path_bytes: usize = code.iter().map(|found| found.path.len()).sum();
+    if path_bytes > STORY_CODE_PATH_BYTES {
+        problems.push(format!(
+            "too long paths: the code refs of {place} have {path_bytes} path bytes, the limit is {STORY_CODE_PATH_BYTES}"
+        ));
     }
 }
 
@@ -870,6 +917,116 @@ mod tests {
 
         assert!(error.starts_with("invalid story: "), "{error}");
         assert!(!error.contains('\n'));
+    }
+
+    /// A story whose step and finding sit at every limit of a title and of code refs.
+    fn at_the_limits() -> Story {
+        let path = "a".repeat(STORY_CODE_PATH_BYTES / STORY_CODE_REFS);
+        let code: Vec<CodeRef> = (0..STORY_CODE_REFS).map(|_| whole(&path)).collect();
+        let title = "x".repeat(STORY_TITLE_CHARS);
+
+        let mut step = step("keep", code.clone());
+        step.title.clone_from(&title);
+        let mut story = story(vec![flow("flow", vec![step])]);
+        story.title.clone_from(&title);
+        story.findings.push(Finding {
+            id: "f".to_owned(),
+            title,
+            body: "body".to_owned(),
+            step: None,
+            code,
+        });
+
+        story
+    }
+
+    fn limit_problems(story: &Story) -> Vec<String> {
+        let mut problems = Vec::new();
+        limits(story, &mut problems);
+
+        problems
+    }
+
+    #[test]
+    fn a_story_at_every_title_and_code_ref_limit_has_no_limit_problem() {
+        assert_eq!(limit_problems(&at_the_limits()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_step_comment_on_a_story_at_the_limits_is_accepted() {
+        let story = at_the_limits();
+        let step = &story.flows[0].steps[0];
+        let anchor = swarm_protocol::StepAnchor {
+            step: Some(step.id.clone()),
+            title: step.title.clone(),
+            code: step.code.clone(),
+            finding: None,
+        };
+
+        assert!(crate::comments::check_step(&anchor, Some(&story)).is_ok());
+    }
+
+    #[test]
+    fn titles_over_the_limit_or_empty_are_refused() {
+        let mut story = at_the_limits();
+        story.title = String::new();
+        story.flows[0].steps[0].title.push('x');
+        story.findings[0].title = "é".repeat(STORY_TITLE_CHARS + 1);
+
+        assert_eq!(
+            limit_problems(&story),
+            [
+                "bad title: the title of the story must be 1 to 200 characters",
+                "bad title: the title of step keep must be 1 to 200 characters",
+                "bad title: the title of finding f must be 1 to 200 characters",
+            ]
+        );
+    }
+
+    #[test]
+    fn too_many_code_refs_are_refused_on_steps_and_findings() {
+        let mut story = at_the_limits();
+        story.flows[0].steps[0].code.push(whole("b"));
+        story.findings[0].code.push(whole("b"));
+
+        let problems = limit_problems(&story);
+
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("too many code refs: 51 in step keep")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("too many code refs: 51 in finding f")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn code_refs_with_too_long_paths_are_refused() {
+        let mut story = at_the_limits();
+        story.flows[0].steps[0].code[0]
+            .path
+            .push_str(&"a".repeat(50));
+        story.findings[0].code = vec![whole(&"a".repeat(STORY_PATH_BYTES + 1))];
+
+        let problems = limit_problems(&story);
+
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("too long paths: the code refs of step keep")),
+            "{problems:?}"
+        );
+        assert!(
+            problems
+                .iter()
+                .any(|problem| problem.starts_with("path too long: a path in finding f")),
+            "{problems:?}"
+        );
     }
 
     #[test]

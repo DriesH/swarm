@@ -105,7 +105,7 @@ The user's sign-off on the Merged changes of a task. It holds only while those c
 _Avoid_: Accept, sign off, LGTM
 
 **Comment**:
-A note the user leaves in Review, on one line, on a step or on a story. It goes through the orchestrator to the worker that owns the code. It becomes outdated when its line or step is gone.
+A note the user leaves in Review, on a line, on a step or on the story. It goes through the orchestrator to the worker that owns the code. It becomes outdated when its line or step is gone.
 _Avoid_: Review note, annotation, feedback
 
 **Story**:
