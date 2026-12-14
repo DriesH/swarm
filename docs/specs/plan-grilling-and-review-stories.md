@@ -258,7 +258,7 @@ On **Merged**, the Review header gets a **Story | Files** switch. It opens on St
 | `lane4` | Violet | `#b48cf2` | `#6d4ad6` |
 | `lane5` | Pink | `#ec7fb0` | `#b4326e` |
 | `lane6` | Orange | `#f0894a` | `#c2410c` |
-| `lane7` | Lime | `#a6c94b` | `#4d7c0f` |
+| `lane7` | Lime | `#a6c94b` | `#4c7b0f` |
 | `lane8` | Sky | `#5cb8f0` | `#0369a1` |
 
 - Every color is at least 5:1 on `panel` in both themes. Lines and dots need 3:1 (WCAG 1.4.11, `GRAPHIC_AA`).

@@ -158,7 +158,13 @@ pub struct ThemeColors {
     pub on_merge: Hsla,
     /// Terminal colors 0-7 (black to white), then the bright 8-15.
     pub ansi: [Hsla; 16],
+    /// Lane colors of a review story, given to the lanes in the story's order.
+    pub lanes: [Hsla; 8],
 }
+
+const LANE_NAMES: [&str; 8] = [
+    "lane1", "lane2", "lane3", "lane4", "lane5", "lane6", "lane7", "lane8",
+];
 
 const ANSI_NAMES: [&str; 16] = [
     "ansi_0", "ansi_1", "ansi_2", "ansi_3", "ansi_4", "ansi_5", "ansi_6", "ansi_7", "ansi_8",
@@ -166,6 +172,11 @@ const ANSI_NAMES: [&str; 16] = [
 ];
 
 impl ThemeColors {
+    /// The color of lane `index`. Past the eighth lane the colors repeat.
+    pub fn lane(&self, index: usize) -> Hsla {
+        self.lanes[index % self.lanes.len()]
+    }
+
     /// Every token with its name. Destructuring makes this fail to compile
     /// when a token is added but not listed.
     pub fn tokens(&self) -> Vec<(&'static str, Hsla)> {
@@ -223,6 +234,7 @@ impl ThemeColors {
             merge,
             on_merge,
             ansi,
+            lanes,
         } = self;
 
         let mut tokens = vec![
@@ -281,6 +293,7 @@ impl ThemeColors {
         ];
 
         tokens.extend(ANSI_NAMES.into_iter().zip(ansi.iter().copied()));
+        tokens.extend(LANE_NAMES.into_iter().zip(lanes.iter().copied()));
 
         tokens
     }
@@ -376,6 +389,16 @@ impl Theme {
                     rgb(0x8ce3f2).into(),
                     rgb(0xf4f4f6).into(),
                 ],
+                lanes: [
+                    rgb(0x6e9bff).into(),
+                    rgb(0x3fb8a8).into(),
+                    rgb(0xd9a441).into(),
+                    rgb(0xb48cf2).into(),
+                    rgb(0xec7fb0).into(),
+                    rgb(0xf0894a).into(),
+                    rgb(0xa6c94b).into(),
+                    rgb(0x5cb8f0).into(),
+                ],
             },
         }
     }
@@ -460,6 +483,16 @@ impl Theme {
                     rgb(0x9f4fd0).into(),
                     rgb(0x137f94).into(),
                     rgb(0x8e8e98).into(),
+                ],
+                lanes: [
+                    rgb(0x285acb).into(),
+                    rgb(0x0f766e).into(),
+                    rgb(0x9a6200).into(),
+                    rgb(0x6d4ad6).into(),
+                    rgb(0xb4326e).into(),
+                    rgb(0xc2410c).into(),
+                    rgb(0x4c7b0f).into(),
+                    rgb(0x0369a1).into(),
                 ],
             },
         }
@@ -1206,5 +1239,45 @@ mod tests {
         global.appearance = Appearance::Light;
         global.system = ThemeKind::Dark;
         assert_eq!(global.active().kind(), ThemeKind::Light);
+    }
+
+    #[test]
+    fn lanes_meet_contrast_on_the_surfaces() {
+        let mut failures = Vec::new();
+
+        for theme in themes() {
+            let colors = theme.colors();
+            let graphic_surfaces = [
+                ("ground", colors.ground),
+                ("raised", colors.raised),
+                ("active", colors.active),
+            ];
+
+            for (name, lane) in LANE_NAMES.into_iter().zip(colors.lanes) {
+                check(
+                    &mut failures,
+                    &theme,
+                    5.0,
+                    (name, lane),
+                    &[("panel", colors.panel)],
+                );
+                check(
+                    &mut failures,
+                    &theme,
+                    GRAPHIC_AA,
+                    (name, lane),
+                    &graphic_surfaces,
+                );
+            }
+        }
+
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn lane_wraps_after_the_eighth_lane() {
+        let colors = Theme::dark().colors().clone();
+
+        assert_eq!(colors.lane(8), colors.lanes[0]);
     }
 }

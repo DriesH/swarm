@@ -7349,6 +7349,26 @@ impl Client {
         })
     }
 
+    fn task_story(&mut self, task: TaskId) -> Option<swarm_protocol::StoryView> {
+        self.send(&Request::TaskStory { call: CALL, task });
+
+        self.wait_for(|event| match event {
+            Event::TaskStory { call: CALL, story } => Some(story.clone()),
+            _ => None,
+        })
+    }
+
+    fn set_story_mark(&mut self, task: TaskId, step: &str, digest: u64, reviewed: bool) {
+        self.until_done(&Request::SetStoryMark {
+            call: CALL,
+            task,
+            step: step.to_owned(),
+            digest,
+            reviewed,
+        })
+        .expect("mark set");
+    }
+
     fn list_checks(&mut self, task: TaskId) -> Option<swarm_protocol::ChecksRun> {
         self.pr_panel(task).expect("panel").run
     }
@@ -13807,6 +13827,53 @@ fn the_notice_comes_when_the_story_writer_posted_and_the_orchestrator_rests() {
             .is_some()
     );
     assert!(client.notices_after_a_pause().is_empty());
+}
+
+#[test]
+fn a_posted_story_is_broadcast_and_served_with_its_steps() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (daemon, mut client, task, _repo) = start_story_task(&fixture);
+    let mut watcher = daemon.connect();
+    watcher.hello();
+    assert_eq!(client.task_story(task.id), None);
+
+    fixture.open_gate("go-a");
+    let changed = watcher.wait_for(|event| match event {
+        Event::StoryChanged { task } => Some(*task),
+        _ => None,
+    });
+    let view = client.task_story(task.id).expect("a story");
+
+    assert_eq!(changed, task.id);
+    let ids: Vec<&str> = view.steps.iter().map(|step| step.id.as_str()).collect();
+    assert_eq!(ids, vec!["step"]);
+    assert!(view.steps[0].changed);
+    assert_eq!(view.steps[0].blocks[0].path, "src.txt");
+    assert_eq!(view.marks, Vec::new());
+}
+
+#[test]
+fn a_story_mark_is_kept_and_cleared() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    let view = client.task_story(task.id).expect("a story");
+    let digest = view.steps[0].digest;
+
+    client.set_story_mark(task.id, "step", digest, true);
+    let marked = client.task_story(task.id).expect("a story").marks;
+    client.set_story_mark(task.id, "step", digest, false);
+    let cleared = client.task_story(task.id).expect("a story").marks;
+
+    assert_eq!(
+        marked,
+        vec![swarm_protocol::StoryMark {
+            step: "step".to_owned(),
+            digest
+        }]
+    );
+    assert_eq!(cleared, Vec::new());
 }
 
 #[test]

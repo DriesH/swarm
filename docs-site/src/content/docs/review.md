@@ -22,8 +22,9 @@ The header shows:
 
 - how many agents work, or **All agents done**
 - where the diff comes from, and the total additions and deletions
+- **Story | Files** (on Merged, when the task has a story)
 - **Live | Merged**
-- **Unified | Split**
+- **Unified | Split** (in Files)
 - **Request changes** (on Merged only) and **Approve**
 
 ## Live and Merged
@@ -36,6 +37,20 @@ Review reads the diff from one of two sources.
 | **Merged** | Only the commits on the task branch since it left the base branch. This is what the pull request will hold. Uncommitted work does not show. | Approve |
 
 The first time Review shows a task, it picks **Live** while a worker works, and **Merged** otherwise. Swarm saves that source for the task. When you pick another source, the new one stays.
+
+## Story
+
+On Merged, a task can have a story: the code changes told as flows and steps. **Story | Files** switches between the story and the file diff. The story opens when it matches the Merged diff. It opens on Overview the first time, then on the flow you read last. When the diff has changed since the story, Review opens on Files. Your pick stays. Live has no story.
+
+- The left column shows the story title, the commit, how many steps you reviewed, **Overview**, one row per flow and **Other changes**.
+- Overview shows the story title and summary, the flow map and a side panel. The flow map has one row per flow and one column per lane. Each step is a dot in its lane: filled when you reviewed it, a ring when not. Hover a dot for the step. Click it, or press Enter, to open the step. The map is one Tab stop: use the arrow keys to move between dots, Home and End to jump to the ends of a row.
+- **Other changes** lists the files the story leaves out of its steps, each with a reason. Click one to see it in Files, where its card shows the reason as a tag.
+- A flow page shows the title, the summary and the lanes. A lane is a part of the system, such as App or Daemon.
+- Each step is a row on the lane rail: its number, title, symbols, **changed** or **unchanged**, and a check. The rail shows which lane a step is in. A bend in the line is a step that moves to another lane.
+- Click a step title to open it. An open step shows what happens, its code, its tests and **Mark as reviewed**. Only one step is open.
+- Code shows added and deleted lines with a bar at the left. Code that a reviewed step already shows folds to one row. **Show** opens it.
+- The check on a step, **Mark as reviewed** and `v` all do the same. A step's check resets when its code changes. Step checks do not affect **Approve**.
+- Keys: `j` and `k` go to the next and previous step, `o` opens or closes the step, `v` toggles its check, `[` and `]` go to the previous and next flow.
 
 ## Who changed a file
 

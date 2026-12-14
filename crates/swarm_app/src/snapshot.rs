@@ -26,6 +26,7 @@ use crate::palette::Overlay;
 use crate::plan_editor::PlanEditor;
 use crate::remove_project::RemoveProjectDialog;
 use crate::review_model::{DiffStyle, LinePos};
+use crate::review_view::{Mode, Page};
 use crate::swarm_view::InspectorTab;
 use crate::tile_order::TileClass;
 use crate::workspace::{RightPanel, View, Workspace};
@@ -435,9 +436,40 @@ fn open_review(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Works
     workspace.set_view(View::Review, cx);
 }
 
+/// Switches Review to the files when it opens on Merged, where a story would show.
+fn show_files(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
+    workspace.sync_review(cx);
+    workspace
+        .review
+        .update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+}
+
+/// Merged on the Story mode, on a page of the sample story.
+fn open_story(workspace: &mut Workspace, page: Page, cx: &mut Context<Workspace>) {
+    workspace.set_view(View::Review, cx);
+    workspace.set_review_source(ReviewSource::Merged, cx);
+    workspace.sync_review(cx);
+    workspace
+        .review
+        .update(cx, |review, cx| review.story_show_page(page, cx));
+}
+
+fn open_review_story(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
+    open_story(workspace, Page::Flow(0), cx);
+}
+
+fn open_review_story_overview(
+    workspace: &mut Workspace,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_story(workspace, Page::Overview, cx);
+}
+
 fn open_review_split(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(ReviewSource::Merged, cx);
+    show_files(workspace, cx);
     workspace
         .review
         .update(cx, |review, cx| review.set_style(DiffStyle::Split, cx));
@@ -451,7 +483,7 @@ fn review_element(
 ) -> Option<usize> {
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(source, cx);
-    workspace.sync_review(cx);
+    show_files(workspace, cx);
 
     let diff = workspace
         .data
@@ -473,13 +505,14 @@ fn review_element(
 fn open_review_folded(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(ReviewSource::Merged, cx);
+    show_files(workspace, cx);
 }
 
 /// Merged, with the large file loaded and on screen.
 fn open_review_loaded(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(ReviewSource::Merged, cx);
-    workspace.sync_review(cx);
+    show_files(workspace, cx);
 
     let Some(diff) = workspace
         .data
@@ -642,6 +675,7 @@ fn approve_sample(workspace: &mut Workspace, cx: &mut Context<Workspace>) {
     workspace.data.comments.clear();
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(ReviewSource::Merged, cx);
+    show_files(workspace, cx);
     workspace.right_panel = Some(RightPanel::PullRequest);
 }
 
@@ -1338,6 +1372,26 @@ pub(crate) fn run(directory: PathBuf, cx: &mut App) {
                 Appearance::Dark,
                 "workspace-review-thread-resolved-dark.png",
                 Some(open_review_thread_resolved),
+            ),
+            (
+                Appearance::Dark,
+                "review-story.png",
+                Some(open_review_story),
+            ),
+            (
+                Appearance::Light,
+                "review-story-light.png",
+                Some(open_review_story),
+            ),
+            (
+                Appearance::Dark,
+                "review-story-overview.png",
+                Some(open_review_story_overview),
+            ),
+            (
+                Appearance::Light,
+                "review-story-overview-light.png",
+                Some(open_review_story_overview),
             ),
             (
                 Appearance::Light,

@@ -26,7 +26,7 @@ pub use client::{
 pub use daemon_stop::{Host, Signal, StopError, System, stop_daemon};
 
 /// Bumped on every incompatible change; the daemon refuses other versions.
-pub const VERSION: u32 = 32;
+pub const VERSION: u32 = 33;
 
 /// The most messages [`Request::ListMessages`] returns.
 pub const MESSAGES_LISTED: usize = 500;
@@ -689,6 +689,62 @@ pub struct ReviewMark {
     pub viewed: Option<u64>,
     /// The digest when the user folded the file.
     pub folded: Option<u64>,
+}
+
+/// The most rows of one [`StoryBlock`].
+pub const STORY_BLOCK_ROWS: usize = 2_000;
+
+/// A task's review story as Review shows it: the posted story and the code of each step
+/// at the story's commit.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StoryView {
+    pub task: TaskId,
+    pub commit: String,
+    /// The Merged fingerprint the story was checked against; equal to the current one
+    /// while the story is current.
+    pub fingerprint: u64,
+    /// The story JSON as posted; parse it with `swarm_protocol::story::Story`.
+    pub json: String,
+    pub posted_at: u64,
+    /// One per step of the story, in story order (flows, then steps).
+    pub steps: Vec<StoryStepCode>,
+    /// The steps the user marked reviewed, with the digest of their code at that time.
+    pub marks: Vec<StoryMark>,
+}
+
+/// The code of one story step.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StoryStepCode {
+    pub id: String,
+    /// Changes when the code of any of the step's blocks changes.
+    pub digest: u64,
+    /// Any block holds an added or deleted line, or is a binary, mode or deleted-file change.
+    pub changed: bool,
+    /// One per code ref of the step, in its order.
+    pub blocks: Vec<StoryBlock>,
+}
+
+/// The code one code ref of a step points at.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StoryBlock {
+    pub path: String,
+    pub lines: Option<(u32, u32)>,
+    /// `None` when the file did not change in the task.
+    pub change: Option<FileChange>,
+    pub binary: bool,
+    pub mode_change: Option<(u32, u32)>,
+    /// The rows to show. A block with `lines` is one hunk of the rows in that range, the
+    /// deleted lines next to them included.
+    pub hunks: Vec<DiffHunk>,
+    /// The rows were cut at [`STORY_BLOCK_ROWS`].
+    pub truncated: bool,
+}
+
+/// A step the user marked reviewed.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct StoryMark {
+    pub step: String,
+    pub digest: u64,
 }
 
 /// A pull request made from a task branch.
@@ -1398,6 +1454,21 @@ pub enum Request {
         task: TaskId,
         marks: Vec<ReviewMark>,
     },
+    /// The review story of the task with the code of each step. Answered with
+    /// [`Event::TaskStory`].
+    TaskStory {
+        call: CallId,
+        task: TaskId,
+    },
+    /// Sets or clears the reviewed check of a story step. `digest` is the
+    /// [`StoryStepCode::digest`] the user saw. Answered with [`Event::Done`].
+    SetStoryMark {
+        call: CallId,
+        task: TaskId,
+        step: String,
+        digest: u64,
+        reviewed: bool,
+    },
     /// The whole old and new text of one file of the diff, line by line, for syntax
     /// highlighting. Answered with [`Event::FileTexts`].
     FileTexts {
@@ -1625,6 +1696,10 @@ pub enum Event {
         task: TaskId,
         draft: PrDraft,
     },
+    /// Sent to every client when a worker posts a story for the task.
+    StoryChanged {
+        task: TaskId,
+    },
     /// The grill agent wrote the project's plan draft.
     PlanDraftChanged {
         project: ProjectId,
@@ -1648,6 +1723,11 @@ pub enum Event {
     ReviewMarks {
         call: CallId,
         marks: Vec<ReviewMark>,
+    },
+    /// `None` when the task has no story.
+    TaskStory {
+        call: CallId,
+        story: Option<StoryView>,
     },
     /// The lines of the file on each side of the diff: line `n` of a [`DiffLine`] on the
     /// old side is `old[n - 1]`. `None` for a side without the file, or a text file

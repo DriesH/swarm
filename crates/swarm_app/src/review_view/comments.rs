@@ -780,6 +780,10 @@ impl ReviewView {
     /// Opens the comment box on the cursor, else on the first changed line of the
     /// selected file.
     pub(crate) fn comment_on_line(&mut self, cx: &mut Context<Self>) {
+        if self.story_shows() {
+            return;
+        }
+
         let pos = self
             .cursor
             .as_ref()

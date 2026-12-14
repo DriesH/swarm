@@ -8,10 +8,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use gpui::SharedString;
+use swarm_protocol::story::{
+    CodeRef, Flow as StoryFlow, Lane as StoryLane, OtherChange, Step as StoryStep, Story, TestRef,
+};
 use swarm_protocol::{
     AgentId as DaemonAgentId, CommentAnchor, CommentEvent, CommentId, CommentState, DiffHunk,
     DiffLine, DiffLineKind, DiffSide, DiffStat, FileChange, FileDiff, Fold, NewComment,
-    ReviewComment, ReviewSource, TaskDiff, TaskId,
+    ReviewComment, ReviewSource, StoryBlock, StoryMark, StoryStepCode, StoryView, TaskDiff, TaskId,
 };
 
 use crate::model::AgentKind;
@@ -1603,6 +1606,398 @@ pub(crate) fn sample_diff(
     }
 }
 
+/// The sample task's review story over the files of its Merged sample diff. Its
+/// fingerprint is the diff's, so it counts as current. Two steps are reviewed.
+#[expect(clippy::too_many_lines, reason = "a table of sample data")]
+pub(crate) fn sample_story(task: TaskId) -> StoryView {
+    let diff = sample_diff(task, ReviewSource::Merged, [DaemonAgentId(0); 3]);
+
+    let block_of = |path: &str, nth: usize| -> StoryBlock {
+        let file = diff
+            .files
+            .iter()
+            .find(|file| file.path.ends_with(path) && !file.hunks.is_empty());
+        let hunk = file.and_then(|file| file.hunks.get(nth));
+        let lines = hunk.map_or((1, 12), |hunk| {
+            (
+                hunk.new_start.max(1),
+                (hunk.new_start + hunk.new_lines).max(2) - 1,
+            )
+        });
+
+        StoryBlock {
+            path: path.to_owned(),
+            lines: Some(lines),
+            change: file.map(|file| file.change),
+            binary: false,
+            mode_change: file.and_then(|file| file.mode_change),
+            hunks: hunk.cloned().into_iter().collect(),
+            truncated: false,
+        }
+    };
+
+    let mut flows = Vec::new();
+    let mut codes = Vec::new();
+    let mut add_flow = |id: &str, title: &str, summary: &str, steps: &[SampleStep]| {
+        let mut made = Vec::new();
+
+        for sample in steps {
+            let blocks: Vec<StoryBlock> = std::iter::once((sample.path, sample.hunk))
+                .chain(sample.also)
+                .map(|(path, hunk)| block_of(path, hunk))
+                .collect();
+            let changed = blocks.iter().any(|block| {
+                block.hunks.iter().any(|hunk| {
+                    hunk.lines.iter().any(|line| {
+                        matches!(line.kind, DiffLineKind::Added | DiffLineKind::Deleted)
+                    })
+                })
+            });
+            let mut hasher = DefaultHasher::new();
+            (
+                sample.id,
+                blocks
+                    .iter()
+                    .map(|block| (&block.path, block.lines))
+                    .collect::<Vec<_>>(),
+            )
+                .hash(&mut hasher);
+
+            made.push(StoryStep {
+                id: sample.id.to_owned(),
+                title: sample.title.to_owned(),
+                lane: sample.lane.to_owned(),
+                depth: sample.depth,
+                symbols: sample
+                    .symbols
+                    .iter()
+                    .map(|symbol| (*symbol).to_owned())
+                    .collect(),
+                what: sample.what.to_owned(),
+                code: blocks
+                    .iter()
+                    .map(|block| CodeRef {
+                        path: block.path.clone(),
+                        lines: block.lines.map(|(first, last)| [first, last]),
+                    })
+                    .collect(),
+                tests: sample
+                    .tests
+                    .iter()
+                    .map(|(name, path, line)| TestRef {
+                        name: (*name).to_owned(),
+                        path: (*path).to_owned(),
+                        line: *line,
+                    })
+                    .collect(),
+            });
+            codes.push(StoryStepCode {
+                id: sample.id.to_owned(),
+                digest: hasher.finish(),
+                changed,
+                blocks,
+            });
+        }
+
+        flows.push(StoryFlow {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            summary: summary.to_owned(),
+            steps: made,
+        });
+    };
+
+    let term = "crates/swarm-term/src";
+    let ui = "crates/swarm-ui/src";
+
+    add_flow(
+        "paint-frame",
+        "The terminal paints a frame",
+        "The element asks the grid for each **cell**, then shapes the text with the font cache.",
+        &[
+            SampleStep::new(
+                "paint-element",
+                "Paint the grid element",
+                "app",
+                0,
+                &["TerminalElement::paint"],
+                "- Walks the **visible rows** and paints each cell.\n- Skips rows that did not change.",
+                &format!("{term}/element.rs"),
+                0,
+                Some((
+                    "paints only changed rows",
+                    "crates/swarm-term/src/element.rs",
+                    188,
+                )),
+            ),
+            SampleStep::new(
+                "lookup-cell",
+                "Look up the cell",
+                "app",
+                1,
+                &["Grid::cell"],
+                "- Reads **one cell** by row and column.\n- Gives `None` past the edge of the grid.\n- Keeps the paint loop free of bounds checks.",
+                &format!("{term}/grid.rs"),
+                0,
+                Some((
+                    "a cell past the edge is none",
+                    "crates/swarm-term/src/grid.rs",
+                    212,
+                )),
+            )
+            .also(&format!("{term}/element.rs"), 0)
+            .test("a cell inside the grid is some", "crates/swarm-term/src/grid.rs", 230),
+            SampleStep::new(
+                "cache-glyphs",
+                "Keep shaped glyphs in the cache",
+                "store",
+                2,
+                &["FontCache", "FontCache::shape"],
+                "Shapes a line once and keeps it.",
+                &format!("{term}/font.rs"),
+                0,
+                Some(("shapes a line once", "crates/swarm-term/src/font.rs", 64)),
+            ),
+            SampleStep::new(
+                "read-pty",
+                "Read the bytes from the pty",
+                "daemon",
+                1,
+                &["Pty::read"],
+                "Reads the **raw bytes** the shell wrote.",
+                &format!("{term}/pty.rs"),
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "resize-pty",
+                "Resize the pty with the grid",
+                "daemon",
+                2,
+                &["Pty::resize"],
+                "Tells the shell the new size.",
+                &format!("{term}/pty.rs"),
+                1,
+                None,
+            ),
+            SampleStep::new(
+                "grid-lib",
+                "Export the grid types",
+                "store",
+                1,
+                &["swarm_term"],
+                "Unchanged: shown for context.",
+                &format!("{term}/lib.rs"),
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "repaint-element",
+                "Paint again after the resize",
+                "app",
+                0,
+                &["TerminalElement::paint"],
+                "Paints the **new** size.",
+                &format!("{term}/element.rs"),
+                1,
+                None,
+            ),
+        ],
+    );
+    add_flow(
+        "theme-tokens",
+        "The theme hands out tokens",
+        "Colors come from tokens, never from raw values.",
+        &[
+            SampleStep::new(
+                "define-tokens",
+                "Define the tokens",
+                "app",
+                0,
+                &["Tokens"],
+                "One struct holds every **color token**.",
+                &format!("{ui}/tokens.rs"),
+                0,
+                Some((
+                    "every token has a light value",
+                    "crates/swarm-ui/src/tokens.rs",
+                    120,
+                )),
+            ),
+            SampleStep::new(
+                "apply-theme",
+                "Apply the tokens in the theme",
+                "app",
+                1,
+                &["Theme::colors"],
+                "The theme reads the tokens.",
+                &format!("{ui}/theme.rs"),
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "save-theme",
+                "Store the chosen theme",
+                "store",
+                1,
+                &["Settings::theme"],
+                "Unchanged: the setting already existed.",
+                "crates/swarm-settings/src/settings.rs",
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "export-theme",
+                "Export the tokens",
+                "app",
+                2,
+                &["swarm_ui"],
+                "Re-exports the new module.",
+                &format!("{ui}/lib.rs"),
+                0,
+                None,
+            ),
+        ],
+    );
+    add_flow(
+        "grid-bench",
+        "A benchmark measures the grid",
+        "The benchmark runs the grid on a large screen.",
+        &[
+            SampleStep::new(
+                "bench-grid",
+                "Benchmark the grid",
+                "app",
+                0,
+                &["bench_grid"],
+                "Times **1000 frames**.",
+                "benches/grid.rs",
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "bench-deps",
+                "Add the benchmark dependency",
+                "daemon",
+                1,
+                &["Cargo.toml"],
+                "Adds the bench crate.",
+                "crates/swarm-term/Cargo.toml",
+                0,
+                None,
+            ),
+            SampleStep::new(
+                "bench-pty",
+                "Feed the benchmark from the pty",
+                "daemon",
+                2,
+                &["Pty::read"],
+                "Reuses the pty reader.",
+                &format!("{term}/pty.rs"),
+                0,
+                None,
+            ),
+        ],
+    );
+
+    let story = Story {
+        title: "Terminal renderer".to_owned(),
+        overview: "The terminal paints **cells** from a grid.\n\n- Glyphs are cached.\n- The theme has tokens.".to_owned(),
+        lanes: vec![
+            StoryLane { id: "app".to_owned(), label: "App".to_owned() },
+            StoryLane { id: "daemon".to_owned(), label: "Daemon".to_owned() },
+            StoryLane { id: "store".to_owned(), label: "Store".to_owned() },
+        ],
+        flows,
+        other: vec![
+            OtherChange {
+                path: "Cargo.lock".to_owned(),
+                reason: "Lock file".to_owned(),
+            },
+            OtherChange {
+                path: "crates/swarm-term/Cargo.toml".to_owned(),
+                reason: "Manifest".to_owned(),
+            },
+        ],
+        findings: Vec::new(),
+    };
+
+    let marks = [0, 7]
+        .iter()
+        .filter_map(|index| codes.get(*index))
+        .map(|code| StoryMark {
+            step: code.id.clone(),
+            digest: code.digest,
+        })
+        .collect();
+
+    StoryView {
+        task,
+        commit: "sample".to_owned(),
+        fingerprint: diff.fingerprint,
+        json: serde_json::to_string(&story).unwrap_or_default(),
+        posted_at: 0,
+        steps: codes,
+        marks,
+    }
+}
+
+/// One step of [`sample_story`].
+struct SampleStep<'a> {
+    id: &'static str,
+    title: &'static str,
+    lane: &'static str,
+    depth: u8,
+    symbols: &'static [&'static str],
+    what: &'static str,
+    path: &'a str,
+    hunk: usize,
+    /// More blocks of other files or hunks: path and hunk.
+    also: Option<(&'a str, usize)>,
+    tests: Vec<(&'static str, &'static str, u32)>,
+}
+
+impl<'a> SampleStep<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "a literal table row of sample data"
+    )]
+    fn new(
+        id: &'static str,
+        title: &'static str,
+        lane: &'static str,
+        depth: u8,
+        symbols: &'static [&'static str],
+        what: &'static str,
+        path: &'a str,
+        hunk: usize,
+        test: Option<(&'static str, &'static str, u32)>,
+    ) -> Self {
+        Self {
+            id,
+            title,
+            lane,
+            depth,
+            symbols,
+            what,
+            path,
+            hunk,
+            also: None,
+            tests: test.into_iter().collect(),
+        }
+    }
+
+    fn also(mut self, path: &'a str, hunk: usize) -> Self {
+        self.also = Some((path, hunk));
+        self
+    }
+
+    fn test(mut self, name: &'static str, path: &'static str, line: u32) -> Self {
+        self.tests.push((name, path, line));
+        self
+    }
+}
+
 const CHANGES_PER_HUNK: u32 = 14;
 const CONTEXT: u32 = 3;
 
@@ -3014,5 +3409,23 @@ mod tests {
                 .count(),
             2
         );
+    }
+
+    #[test]
+    fn the_sample_story_matches_its_steps_and_is_current() {
+        let task = TaskId(7);
+        let merged = sample_diff(task, ReviewSource::Merged, [DaemonAgentId(0); 3]);
+
+        let story = sample_story(task);
+        let marks = story.marks.clone();
+        let model = crate::story_model::StoryModel::new(Rc::new(story), &marks)
+            .expect("the sample story is valid");
+
+        assert!(model.is_current(Some(merged.fingerprint)));
+        assert_eq!(
+            model.flows.iter().map(|flow| flow.len).collect::<Vec<_>>(),
+            [7, 4, 3]
+        );
+        assert_eq!(model.progress(), (2, 14));
     }
 }

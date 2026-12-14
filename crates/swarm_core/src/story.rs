@@ -4,11 +4,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use swarm_protocol::FileChange;
+use std::path::Path;
+
 use swarm_protocol::story::{STORY_BYTES, STORY_FLOWS, STORY_LANES, STORY_STEPS_PER_FLOW, Story};
+use swarm_protocol::{
+    DiffHunk, DiffLine, DiffLineKind, FileChange, FileDiff, STORY_BLOCK_ROWS, StoryBlock,
+};
 
 use crate::Error;
-use crate::git::{BlobShape, ChangedLines};
+use crate::git::{self, BlobShape, ChangedLines, DiffBudget, DiffScope, Fingerprint};
 
 /// The most problems one check reports.
 const PROBLEMS_LISTED: usize = 100;
@@ -395,6 +399,348 @@ fn uncovered_parts((first, last): (u32, u32), covers: &[(u32, u32)]) -> Vec<(u32
     parts.push((next, last));
 
     parts
+}
+
+/// A path of a story as the task changed it, and its lines at the story's commit.
+pub struct StoryFile {
+    diff: Option<FileDiff>,
+    lines: Option<Vec<String>>,
+}
+
+impl StoryFile {
+    /// Reads the diff of `path` from `base` to `commit`, and its lines at `commit`.
+    pub fn read(worktree: &Path, base: &str, commit: &str, path: &str) -> Result<Self, Error> {
+        let path = Path::new(path);
+        let diff = git::worktree_file(
+            worktree,
+            base,
+            commit,
+            DiffScope::Committed,
+            path,
+            &mut DiffBudget::unlimited(),
+        )?
+        .map(|file| file.diff);
+        let lines = git::blob_lines(worktree, commit, path)?;
+
+        Ok(Self { diff, lines })
+    }
+}
+
+/// One row of the full diff of a file, with its line number on each side. A row without a
+/// line on a side holds the number the next line of that side gets.
+struct Row {
+    kind: DiffLineKind,
+    text: String,
+    old: u32,
+    new: u32,
+}
+
+enum Slot {
+    Row(Row),
+    /// Unchanged lines left out, so the rows around it do not touch.
+    Skipped,
+}
+
+/// Builds the block of a code ref and writes what it shows into `digest`. Returns the
+/// block and whether it holds a change.
+pub fn story_block(
+    path: &str,
+    lines: Option<[u32; 2]>,
+    file: &StoryFile,
+    digest: &mut Fingerprint,
+) -> (StoryBlock, bool) {
+    let mut hunks = match lines {
+        Some([first, last]) => range_hunk(file, first, last).into_iter().collect(),
+        None => whole_hunks(file),
+    };
+
+    let binary = file.diff.as_ref().is_some_and(|diff| diff.binary);
+    let mode_change = file.diff.as_ref().and_then(|diff| diff.mode_change);
+    let change = file.diff.as_ref().map(|diff| diff.change);
+
+    digest.write_text(path.as_bytes());
+    match lines {
+        Some(_) => digest.write_u64(1),
+        None => digest.write_u64(0),
+    }
+    for line in hunks.iter().flat_map(|hunk| &hunk.lines) {
+        digest.write(&[kind_byte(line.kind)]);
+        digest.write_text(line.text.as_bytes());
+    }
+    digest.write(&[u8::from(binary)]);
+    if hunks.is_empty()
+        && (binary || mode_change.is_some() || lines.is_none())
+        && let Some(diff) = &file.diff
+    {
+        digest.write_u64(diff.digest);
+    }
+    match mode_change {
+        Some((old, new)) => {
+            digest.write_u64(1);
+            digest.write_u64(u64::from(old));
+            digest.write_u64(u64::from(new));
+        }
+        None => digest.write_u64(0),
+    }
+
+    let changed = binary
+        || mode_change.is_some()
+        || change == Some(FileChange::Deleted)
+        || hunks
+            .iter()
+            .flat_map(|hunk| &hunk.lines)
+            .any(|line| matches!(line.kind, DiffLineKind::Added | DiffLineKind::Deleted));
+
+    let truncated = cut_rows(&mut hunks, STORY_BLOCK_ROWS);
+
+    let block = StoryBlock {
+        path: path.to_owned(),
+        lines: lines.map(|[first, last]| (first, last)),
+        change,
+        binary,
+        mode_change,
+        hunks,
+        truncated,
+    };
+
+    (block, changed)
+}
+
+fn kind_byte(kind: DiffLineKind) -> u8 {
+    match kind {
+        DiffLineKind::Context => 0,
+        DiffLineKind::Added => 1,
+        DiffLineKind::Deleted => 2,
+        DiffLineKind::NoNewline => 3,
+    }
+}
+
+/// The diff hunks of the file; for a file that did not change, one hunk of its lines.
+fn whole_hunks(file: &StoryFile) -> Vec<DiffHunk> {
+    if let Some(diff) = &file.diff {
+        return diff.hunks.clone();
+    }
+
+    let Some(lines) = file.lines.as_ref().filter(|lines| !lines.is_empty()) else {
+        return Vec::new();
+    };
+    let count = u32::try_from(lines.len()).unwrap_or(u32::MAX);
+
+    vec![DiffHunk {
+        old_start: 1,
+        old_lines: count,
+        new_start: 1,
+        new_lines: count,
+        section: String::new(),
+        lines: lines
+            .iter()
+            .map(|text| DiffLine {
+                kind: DiffLineKind::Context,
+                text: text.clone(),
+            })
+            .collect(),
+    }]
+}
+
+/// Keeps the first `limit` rows of the hunks and fixes their counts. True when it cut.
+fn cut_rows(hunks: &mut Vec<DiffHunk>, limit: usize) -> bool {
+    let mut left = limit;
+
+    for (index, hunk) in hunks.iter_mut().enumerate() {
+        if hunk.lines.len() <= left {
+            left -= hunk.lines.len();
+            continue;
+        }
+
+        hunk.lines.truncate(left);
+        (hunk.old_lines, hunk.new_lines) = counts(&hunk.lines);
+        hunks.truncate(index + 1);
+
+        return true;
+    }
+
+    false
+}
+
+fn counts(lines: &[DiffLine]) -> (u32, u32) {
+    let count = |kinds: [DiffLineKind; 2]| {
+        let found = lines
+            .iter()
+            .filter(|line| kinds.contains(&line.kind))
+            .count();
+
+        u32::try_from(found).unwrap_or(u32::MAX)
+    };
+
+    (
+        count([DiffLineKind::Context, DiffLineKind::Deleted]),
+        count([DiffLineKind::Context, DiffLineKind::Added]),
+    )
+}
+
+/// The first line a side of a hunk covers; git names the line before when it covers none.
+fn first_line(start: u32, count: u32) -> u32 {
+    if count == 0 { start + 1 } else { start }
+}
+
+/// The rows of lines `first..=last` of the new file as one hunk, with the deleted rows
+/// that sit directly before them, and the ones after the end of the file when `last` is
+/// its last line. `None` when no row is left.
+fn range_hunk(file: &StoryFile, first: u32, last: u32) -> Option<DiffHunk> {
+    let hunks = file.diff.as_ref().map_or(&[][..], |diff| &diff.hunks[..]);
+    let lines = file.lines.as_deref();
+    let file_length = lines.map_or(0, |lines| u32::try_from(lines.len()).unwrap_or(u32::MAX));
+
+    let slots = slots_around(hunks, lines, (first, last));
+    let rows = kept_rows(slots, (first, last), file_length);
+    let (old_start, new_start) = rows.first().map(|row| (row.old, row.new))?;
+
+    let lines: Vec<DiffLine> = rows
+        .into_iter()
+        .map(|row| DiffLine {
+            kind: row.kind,
+            text: row.text,
+        })
+        .collect();
+    let (old_lines, new_lines) = counts(&lines);
+
+    Some(DiffHunk {
+        old_start,
+        old_lines,
+        new_start,
+        new_lines,
+        section: String::new(),
+        lines,
+    })
+}
+
+/// Every row of the hunks, and the unchanged lines between them that are in the range.
+fn slots_around(hunks: &[DiffHunk], lines: Option<&[String]>, range: (u32, u32)) -> Vec<Slot> {
+    let mut slots = Vec::new();
+    let mut next_new = 1_u32;
+    let mut delta = 0_i64;
+
+    for hunk in hunks {
+        let mut old = first_line(hunk.old_start, hunk.old_lines);
+        let mut new = first_line(hunk.new_start, hunk.new_lines);
+
+        push_gap(&mut slots, lines, (next_new, new), delta, range);
+
+        for line in &hunk.lines {
+            slots.push(Slot::Row(Row {
+                kind: line.kind,
+                text: line.text.clone(),
+                old,
+                new,
+            }));
+
+            match line.kind {
+                DiffLineKind::Context => {
+                    old += 1;
+                    new += 1;
+                }
+                DiffLineKind::Added => new += 1,
+                DiffLineKind::Deleted => old += 1,
+                DiffLineKind::NoNewline => {}
+            }
+        }
+
+        next_new = new;
+        delta = i64::from(old) - i64::from(new);
+    }
+
+    let end = lines.map_or(next_new, |lines| {
+        u32::try_from(lines.len())
+            .unwrap_or(u32::MAX)
+            .saturating_add(1)
+    });
+    push_gap(&mut slots, lines, (next_new, end), delta, range);
+
+    slots
+}
+
+/// Adds the unchanged lines `from..to` of the new file that are in the range.
+fn push_gap(
+    slots: &mut Vec<Slot>,
+    lines: Option<&[String]>,
+    (from, to): (u32, u32),
+    delta: i64,
+    (first, last): (u32, u32),
+) {
+    let low = from.max(first);
+    let high = to.min(last.saturating_add(1));
+
+    if from >= to {
+        return;
+    }
+    if low >= high {
+        slots.push(Slot::Skipped);
+        return;
+    }
+    if from < low {
+        slots.push(Slot::Skipped);
+    }
+
+    for new in low..high {
+        let Some(text) = lines.and_then(|lines| lines.get(new as usize - 1)) else {
+            break;
+        };
+
+        slots.push(Slot::Row(Row {
+            kind: DiffLineKind::Context,
+            text: text.clone(),
+            old: u32::try_from(i64::from(new) + delta).unwrap_or(0),
+            new,
+        }));
+    }
+
+    if high < to {
+        slots.push(Slot::Skipped);
+    }
+}
+
+/// The rows that belong to the range.
+fn kept_rows(slots: Vec<Slot>, (first, last): (u32, u32), file_length: u32) -> Vec<Row> {
+    let mut keep = vec![false; slots.len()];
+    // Whether the next row with a new line is kept; deleted rows follow its fate.
+    let mut next_kept = file_length > 0 && last >= file_length;
+
+    for (index, slot) in slots.iter().enumerate().rev() {
+        let Slot::Row(row) = slot else {
+            next_kept = false;
+            continue;
+        };
+
+        match row.kind {
+            DiffLineKind::Deleted => keep[index] = next_kept,
+            DiffLineKind::Context | DiffLineKind::Added => {
+                keep[index] = (first..=last).contains(&row.new);
+                next_kept = keep[index];
+            }
+            DiffLineKind::NoNewline => {}
+        }
+    }
+
+    let mut kept = Vec::new();
+    let mut previous_kept = false;
+    for (slot, keep) in slots.into_iter().zip(keep) {
+        let Slot::Row(row) = slot else {
+            previous_kept = false;
+            continue;
+        };
+
+        // A no-newline marker belongs to the row before it.
+        previous_kept = if row.kind == DiffLineKind::NoNewline {
+            previous_kept
+        } else {
+            keep
+        };
+        if previous_kept {
+            kept.push(row);
+        }
+    }
+
+    kept
 }
 
 #[cfg(test)]

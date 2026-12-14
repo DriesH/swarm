@@ -26,11 +26,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use swarm_protocol::story::Story;
 use swarm_protocol::{
     AgentChange, AgentId, AgentInfo, AgentLifecycle, AgentRole, BranchSource, CloseCheck,
     CloseStep, CreateTask, DIFF_FILES, DiffStat, ExistingBranch, FileChange, FileDiff, FileTexts,
     GithubStatus, PrLink, ProjectConfigFields, ProjectId, ProjectInfo, ReviewMark, ReviewSource,
-    TaskBranch, TaskBranchList, TaskDiff, TaskId, TaskInfo, TerminalId,
+    StoryStepCode, StoryView, TaskBranch, TaskBranchList, TaskDiff, TaskId, TaskInfo, TerminalId,
 };
 use swarm_term::ExitStatus;
 
@@ -1376,6 +1377,75 @@ impl Projects {
             .ok_or_else(|| Error::Invalid("the task has no worktree to read".to_owned()))?;
 
         Ok((section.base.clone(), plan.head))
+    }
+
+    /// The story of the task with the code of each step at the story's commit. `None`
+    /// without a story.
+    pub fn story_view(&self, task: TaskId) -> Result<Option<StoryView>, Error> {
+        let stored = lock(&self.store).story(task)?;
+        let Some(stored) = stored else {
+            return Ok(None);
+        };
+
+        let parsed: Story = serde_json::from_str(&stored.json)
+            .map_err(|error| Error::Invalid(format!("the stored story is invalid: {error}")))?;
+
+        let info = self.task(task)?;
+        let base = git::merge_base_at(&info.worktree, &stored.commit, &info.base)?;
+
+        let mut files: HashMap<String, story::StoryFile> = HashMap::new();
+        let mut steps = Vec::new();
+        for step in parsed.flows.iter().flat_map(|flow| &flow.steps) {
+            let mut digest = git::Fingerprint::default();
+            let mut changed = false;
+            let mut blocks = Vec::new();
+
+            for code in &step.code {
+                if !files.contains_key(&code.path) {
+                    let file =
+                        story::StoryFile::read(&info.worktree, &base, &stored.commit, &code.path)?;
+                    files.insert(code.path.clone(), file);
+                }
+                let Some(file) = files.get(&code.path) else {
+                    continue;
+                };
+
+                let (block, block_changed) =
+                    story::story_block(&code.path, code.lines, file, &mut digest);
+                changed |= block_changed;
+                blocks.push(block);
+            }
+
+            steps.push(StoryStepCode {
+                id: step.id.clone(),
+                digest: digest.finish(),
+                changed,
+                blocks,
+            });
+        }
+
+        let marks = lock(&self.store).story_marks(task)?;
+
+        Ok(Some(StoryView {
+            task,
+            commit: stored.commit,
+            fingerprint: stored.fingerprint,
+            json: stored.json,
+            posted_at: stored.posted_at,
+            steps,
+            marks,
+        }))
+    }
+
+    /// Marks the step of the task's story reviewed with this digest, or clears its mark.
+    pub fn set_story_mark(
+        &self,
+        task: TaskId,
+        step: &str,
+        digest: u64,
+        reviewed: bool,
+    ) -> Result<(), Error> {
+        lock(&self.store).set_story_mark(task, step, digest, reviewed)
     }
 
     /// The story of the task, as it was posted.

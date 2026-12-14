@@ -361,6 +361,8 @@ pub(crate) struct Workspace {
     pub(crate) comment_sync: crate::review_comments::CommentSync,
     /// The viewed and folded marks of Review, kept in step with the daemon.
     pub(crate) marks_sync: crate::review_view::MarksSync,
+    /// The review stories of Review, kept in step with the daemon.
+    pub(crate) story_sync: crate::story_model::StorySync,
     /// Moves keyboard focus into Review at the next frame.
     pub(crate) pending_review_focus: bool,
     pub(crate) review_poll: Option<DiffPoll>,
@@ -556,6 +558,7 @@ impl Workspace {
             comments_listed: None,
             comment_sync: crate::review_comments::CommentSync::default(),
             marks_sync: crate::review_view::MarksSync::default(),
+            story_sync: crate::story_model::StorySync::default(),
             pending_review_focus: false,
             review_poll: None,
             live_poll: None,
@@ -808,6 +811,7 @@ impl Workspace {
         self.view = view;
         if view != View::Review {
             self.forget_comment_listing();
+            self.story_sync.failed.clear();
         }
         self.review_agent = None;
         self.review_file = None;
