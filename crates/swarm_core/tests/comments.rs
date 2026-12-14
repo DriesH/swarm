@@ -9,12 +9,17 @@ use std::sync::{Arc, Mutex};
 
 use swarm_core::comments::Written;
 use swarm_core::store::{MAX_MESSAGE_BYTES, NewAgent, Store};
-use swarm_core::{Error, Projects, WorkerCheckout, git};
+use swarm_core::{Error, Projects, StoryPosted, WorkerCheckout, git};
+use swarm_protocol::story::CodeRef;
 use swarm_protocol::{
     AgentInfo, AgentKind, AgentLifecycle, AgentRole, COMMENT_BYTES, CommentAnchor, CommentId,
-    CommentState, CreateTask, DiffSide, MessageInfo, MessageKind, NewComment, ReviewComment,
-    ReviewSource, TaskBranch, TaskId, TaskInfo,
+    CommentState, CreateTask, DiffSide, LineAnchor, MessageInfo, MessageKind, NewComment,
+    ReviewComment, ReviewSource, StepAnchor, TaskBranch, TaskId, TaskInfo,
 };
+
+fn line_of(comment: &ReviewComment) -> u32 {
+    comment.anchor.line().expect("a line anchor").line
+}
 
 static NEXT_FOLDER: AtomicU32 = AtomicU32::new(0);
 
@@ -183,8 +188,8 @@ impl Setup {
         text: &str,
         before: Option<&str>,
         after: Option<&str>,
-    ) -> CommentAnchor {
-        CommentAnchor {
+    ) -> LineAnchor {
+        LineAnchor {
             worktree: self.task.worktree.clone(),
             path: PathBuf::from("src.rs"),
             side: DiffSide::New,
@@ -195,12 +200,12 @@ impl Setup {
         }
     }
 
-    fn comment(&self, source: ReviewSource, anchor: CommentAnchor, body: &str) -> NewComment {
+    fn comment(&self, source: ReviewSource, anchor: LineAnchor, body: &str) -> NewComment {
         NewComment {
             task: self.task.id,
             parent: None,
             source,
-            anchor,
+            anchor: CommentAnchor::Line(anchor),
             body: body.to_owned(),
         }
     }
@@ -493,8 +498,9 @@ fn a_reply_follows_its_parent_and_takes_its_anchor() {
     assert_eq!(waits.comments[0].state, CommentState::Pending);
     assert_eq!(goes.messages.len(), 1);
     assert_eq!(goes.comments[0].state, CommentState::Sent);
-    assert_eq!(goes.comments[0].anchor.text, "three");
-    assert_eq!(goes.comments[0].anchor.line, 3);
+    let line = goes.comments[0].anchor.line().expect("a line anchor");
+    assert_eq!(line.text, "three");
+    assert_eq!(line.line, 3);
     assert_eq!(goes.comments[0].parent, Some(sent.id));
 
     setup.resolve(sent.id, true).expect("resolve");
@@ -648,7 +654,7 @@ fn the_anchor_moves_when_lines_are_inserted_above() {
     let listed = setup.listed();
 
     assert_eq!(listed[0].id, comment.id);
-    assert_eq!(listed[0].anchor.line, 5);
+    assert_eq!(line_of(&listed[0]), 5);
     assert!(!listed[0].outdated);
     let stored = setup
         .store
@@ -657,7 +663,7 @@ fn the_anchor_moves_when_lines_are_inserted_above() {
         .comment(comment.id)
         .expect("read")
         .expect("row");
-    assert_eq!(stored.anchor.line, 5, "the new line is saved");
+    assert_eq!(line_of(&stored), 5, "the new line is saved");
 }
 
 #[test]
@@ -671,7 +677,7 @@ fn equal_lines_are_told_apart_by_their_neighbors() {
 
     setup.write("x\nc\nx\nb\nx\nc\nx\n");
 
-    assert_eq!(setup.listed()[0].anchor.line, 5, "{comment:?}");
+    assert_eq!(line_of(&setup.listed()[0]), 5, "{comment:?}");
 }
 
 #[test]
@@ -681,7 +687,7 @@ fn equal_lines_without_neighbors_pick_the_nearest() {
 
     setup.write("x\nq\nx\nq\nq\nx\n");
 
-    assert_eq!(setup.listed()[0].anchor.line, 3);
+    assert_eq!(line_of(&setup.listed()[0]), 3);
 }
 
 #[test]
@@ -692,12 +698,12 @@ fn a_gone_line_is_outdated_and_comes_back() {
     setup.write("one\ntwo\nfour\n");
     let gone = setup.listed();
     assert!(gone[0].outdated);
-    assert_eq!(gone[0].anchor.line, 3, "the line stays where it was");
+    assert_eq!(line_of(&gone[0]), 3, "the line stays where it was");
 
     setup.write("zero\none\ntwo\nthree\nfour\n");
     let back = setup.listed();
     assert!(!back[0].outdated);
-    assert_eq!(back[0].anchor.line, 4);
+    assert_eq!(line_of(&back[0]), 4);
 
     std::fs::remove_file(setup.path()).expect("remove");
     assert!(setup.listed()[0].outdated, "a missing file is outdated");
@@ -714,7 +720,7 @@ fn the_old_side_reads_the_base_version() {
     let listed = setup.listed();
 
     assert!(!listed[0].outdated);
-    assert_eq!(listed[0].anchor.line, 3, "the base version did not change");
+    assert_eq!(line_of(&listed[0]), 3, "the base version did not change");
 
     let mut gone = setup.anchor(2, "missing", None, None);
     gone.side = DiffSide::Old;
@@ -730,12 +736,13 @@ fn merged_reads_head_and_not_the_working_tree() {
     setup.write("zero\none\ntwo\nthree\nfour\n");
     let uncommitted = setup.listed();
     assert_eq!(
-        uncommitted[0].anchor.line, 3,
+        line_of(&uncommitted[0]),
+        3,
         "uncommitted work does not count"
     );
 
     setup.commit("api", "src.rs");
-    assert_eq!(setup.listed()[0].anchor.line, 4);
+    assert_eq!(line_of(&setup.listed()[0]), 4);
 
     setup.write("one\ntwo\nfour\n");
     let still = setup.listed();
@@ -752,7 +759,7 @@ fn a_comment_in_an_own_worktree_follows_that_file() {
 
     std::fs::write(ui.worktree.join("src.rs"), "a\nb\none\ntwo\n").expect("file");
 
-    assert_eq!(setup.listed()[0].anchor.line, 4);
+    assert_eq!(line_of(&setup.listed()[0]), 4);
 }
 
 #[test]
@@ -828,7 +835,7 @@ fn a_closed_task_takes_no_new_comment_and_sends_none() {
 fn a_task_without_an_orchestrator_cannot_send() {
     let setup = setup(FILE);
     let other = new_task(&setup.projects, setup.task.project, "Bare");
-    let anchor = CommentAnchor {
+    let anchor = LineAnchor {
         worktree: other.worktree.clone(),
         ..setup.anchor(1, "one", None, None)
     };
@@ -1166,4 +1173,318 @@ fn concurrent_sends_post_each_comment_once() {
     assert_eq!(sent.len(), 1, "exactly one call sends");
     assert_eq!(setup.messages().len(), 1);
     assert_eq!(setup.states(), [CommentState::Sent; 3]);
+}
+
+/// A task with `src.rs` committed by `api` and `other.rs` committed by `ui`, in the
+/// Merged diff.
+fn story_setup() -> Setup {
+    let setup = setup(FILE);
+    setup.worker("api", false);
+    setup.worker("ui", false);
+    setup.write("one\ntwo\nthree\nfour\nfive\n");
+    setup.commit("api", "src.rs");
+    std::fs::write(setup.task.worktree.join("other.rs"), "a\nb\n").expect("file");
+    setup.commit("ui", "other.rs");
+
+    setup
+}
+
+impl Setup {
+    /// Posts a story with the given steps: `s1` holds `src.rs`, `s2` holds `other.rs`
+    /// (listed under `other` when `s2` is left out), and `f1` is a finding on `s1`.
+    fn post_story(&self, steps: &[&str]) {
+        let code = |path: &str| serde_json::json!([{ "path": path }]);
+        let step = |id: &str, path: &str| {
+            serde_json::json!({
+                "id": id, "title": id, "lane": "app", "what": "It happens.", "code": code(path)
+            })
+        };
+        let paths = [("s1", "src.rs"), ("s2", "other.rs")];
+        let kept: Vec<_> = paths
+            .iter()
+            .filter(|(id, _)| steps.contains(id))
+            .map(|(id, path)| step(id, path))
+            .collect();
+        let other: Vec<_> = paths
+            .iter()
+            .filter(|(id, _)| !steps.contains(id))
+            .map(
+                |(_, path)| serde_json::json!({ "path": path, "reason": "Not part of the story." }),
+            )
+            .collect();
+        let json = serde_json::json!({
+            "title": "Work",
+            "overview": "What the work does.",
+            "lanes": [{ "id": "app", "label": "App" }],
+            "flows": [{ "id": "flow", "title": "A flow", "summary": "It flows.", "steps": kept }],
+            "other": other,
+            "findings": [{ "id": "f1", "title": "A risk", "body": "Look.", "step": "s1" }],
+        })
+        .to_string();
+
+        let posted = self
+            .projects
+            .post_story(self.task.id, swarm_protocol::AgentId(1), &json)
+            .expect("post");
+        assert!(matches!(posted, StoryPosted::Kept { .. }), "{posted:?}");
+    }
+
+    fn step_comment(
+        &self,
+        source: ReviewSource,
+        step: Option<&str>,
+        finding: Option<&str>,
+        code: &[(&str, Option<[u32; 2]>)],
+        body: &str,
+    ) -> NewComment {
+        NewComment {
+            task: self.task.id,
+            parent: None,
+            source,
+            anchor: CommentAnchor::Step(StepAnchor {
+                step: step.map(str::to_owned),
+                title: "Look up the cell".to_owned(),
+                code: code
+                    .iter()
+                    .map(|(path, lines)| CodeRef {
+                        path: (*path).to_owned(),
+                        lines: *lines,
+                    })
+                    .collect(),
+                finding: finding.map(str::to_owned),
+            }),
+            body: body.to_owned(),
+        }
+    }
+}
+
+#[test]
+fn a_step_comment_waits_and_goes_out_with_line_comments_in_one_batch() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    let line = setup.add(ReviewSource::Merged, 1, "one", "A");
+
+    let step = setup.add_comment(&setup.step_comment(
+        ReviewSource::Merged,
+        Some("s1"),
+        None,
+        &[("src.rs", Some([1, 2])), ("other.rs", None)],
+        "Keep the bounds check.",
+    ));
+    assert!(step.messages.is_empty());
+    assert_eq!(step.comments[0].state, CommentState::Pending);
+    assert!(!step.comments[0].outdated);
+
+    let written = setup.send_all().expect("send");
+
+    assert_eq!(written.messages.len(), 1);
+    assert_eq!(written.comments.len(), 2);
+    let blocks: Vec<&str> = written.messages[0].text.split("\n\n").collect();
+    assert_eq!(blocks[0], "2 comments:");
+    assert!(blocks[1].starts_with(&format!("#{} for api · \"src.rs\":1", line.id.0)));
+    assert_eq!(
+        blocks[2],
+        format!(
+            "#{} for api, ui · step \"Look up the cell\"\n\"src.rs\":1-2, \"other.rs\"\nKeep the bounds check.",
+            step.comments[0].id.0
+        )
+    );
+    assert_eq!(
+        written.comments[1].to, None,
+        "two owners leave it with the orchestrator"
+    );
+}
+
+#[test]
+fn a_story_comment_says_story_and_has_no_code_line() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    let comment =
+        setup.add_comment(&setup.step_comment(ReviewSource::Merged, None, None, &[], "Split it."));
+
+    let written = setup.send_all().expect("send");
+
+    assert_eq!(
+        written.messages[0].text,
+        format!(
+            "1 comment:\n\n#{} for you · story\nSplit it.",
+            comment.comments[0].id.0
+        )
+    );
+}
+
+#[test]
+fn a_step_comment_with_one_owner_is_for_that_worker() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    setup.add_comment(&setup.step_comment(
+        ReviewSource::Merged,
+        Some("s2"),
+        None,
+        &[("other.rs", Some([1, 2]))],
+        "Rename.",
+    ));
+
+    let written = setup.send_all().expect("send");
+
+    assert!(written.comments[0].to.is_some());
+    assert!(written.messages[0].text.contains(" for ui · step "));
+}
+
+#[test]
+fn a_live_step_comment_is_refused() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+
+    let result =
+        setup.try_add(&setup.step_comment(ReviewSource::Live, Some("s1"), None, &[], "No."));
+
+    let Err(Error::Invalid(message)) = result else {
+        panic!("a live step comment is refused");
+    };
+    assert!(message.contains("Merged"), "{message}");
+    assert!(setup.messages().is_empty());
+}
+
+#[test]
+fn a_bad_step_comment_is_refused() {
+    let setup = story_setup();
+    let without_story =
+        setup.try_add(&setup.step_comment(ReviewSource::Merged, None, None, &[], "No story."));
+    assert!(without_story.is_err(), "the task has no story yet");
+    setup.post_story(&["s1", "s2"]);
+
+    let comment = |step, finding, code: &[(&str, Option<[u32; 2]>)]| {
+        setup.step_comment(ReviewSource::Merged, step, finding, code, "x")
+    };
+    let mut cases = vec![
+        ("unknown step", comment(Some("nope"), None, &[])),
+        ("unknown finding", comment(None, Some("nope"), &[])),
+        (
+            "line zero",
+            comment(None, None, &[("src.rs", Some([0, 2]))]),
+        ),
+        (
+            "backwards",
+            comment(None, None, &[("src.rs", Some([3, 2]))]),
+        ),
+        ("absolute", comment(None, None, &[("/etc/passwd", None)])),
+        ("parent", comment(None, None, &[("../x", None)])),
+        ("git", comment(None, None, &[(".git/config", None)])),
+        ("many", comment(None, None, &vec![("src.rs", None); 51])),
+    ];
+    for title in [String::new(), "t".repeat(201)] {
+        let mut new = comment(None, None, &[]);
+        if let CommentAnchor::Step(anchor) = &mut new.anchor {
+            anchor.title = title;
+        }
+        cases.push(("title", new));
+    }
+
+    for (name, new) in cases {
+        assert!(setup.try_add(&new).is_err(), "{name}");
+    }
+    assert!(setup.states().is_empty());
+    assert!(
+        setup
+            .try_add(&comment(
+                Some("s1"),
+                Some("f1"),
+                &[("src.rs", Some([1, 5]))]
+            ))
+            .is_ok()
+    );
+}
+
+#[test]
+fn a_step_comment_is_outdated_when_a_new_story_drops_its_step_and_comes_back() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    setup.add_comment(&setup.step_comment(ReviewSource::Merged, Some("s2"), None, &[], "A"));
+    setup.add_comment(&setup.step_comment(ReviewSource::Merged, None, None, &[], "B"));
+    let outdated = || -> Vec<bool> {
+        setup
+            .listed()
+            .iter()
+            .map(|comment| comment.outdated)
+            .collect()
+    };
+    assert_eq!(outdated(), [false, false]);
+
+    setup.post_story(&["s1"]);
+    assert_eq!(
+        outdated(),
+        [true, false],
+        "a story comment is never outdated"
+    );
+
+    setup.post_story(&["s1", "s2"]);
+    assert_eq!(outdated(), [false, false]);
+}
+
+#[test]
+fn a_reply_to_a_step_comment_takes_its_anchor() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    let parent = setup.add_comment(&setup.step_comment(
+        ReviewSource::Merged,
+        Some("s1"),
+        Some("f1"),
+        &[("src.rs", Some([1, 2]))],
+        "A",
+    ));
+
+    let reply = setup.add_comment(&setup.reply(parent.comments[0].id, "B"));
+
+    assert_eq!(reply.comments[0].anchor, parent.comments[0].anchor);
+    assert_eq!(reply.comments[0].state, CommentState::Pending);
+}
+
+#[test]
+fn a_raised_finding_is_a_comment_that_names_it() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+    setup.add_comment(&setup.step_comment(ReviewSource::Merged, Some("s1"), Some("f1"), &[], "x"));
+
+    let raised: Vec<_> = setup
+        .listed()
+        .iter()
+        .filter_map(|comment| comment.anchor.step()?.finding.clone())
+        .collect();
+
+    assert_eq!(raised, ["f1"]);
+}
+
+#[test]
+fn only_a_finding_of_the_story_can_be_dismissed() {
+    let setup = story_setup();
+    setup.post_story(&["s1", "s2"]);
+
+    assert!(
+        setup
+            .projects
+            .set_finding_dismissed(setup.task.id, "nope", true)
+            .is_err()
+    );
+    setup
+        .projects
+        .set_finding_dismissed(setup.task.id, "f1", true)
+        .expect("dismiss");
+    let view = setup
+        .projects
+        .story_view(setup.task.id)
+        .expect("view")
+        .expect("story");
+    assert_eq!(view.dismissed, ["f1"]);
+
+    setup
+        .projects
+        .set_finding_dismissed(setup.task.id, "f1", false)
+        .expect("clear");
+    let view = setup
+        .projects
+        .story_view(setup.task.id)
+        .expect("view")
+        .expect("story");
+    assert!(view.dismissed.is_empty());
 }

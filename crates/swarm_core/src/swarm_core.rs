@@ -1425,6 +1425,7 @@ impl Projects {
         }
 
         let marks = lock(&self.store).story_marks(task)?;
+        let dismissed = lock(&self.store).dismissed_findings(task)?;
 
         Ok(Some(StoryView {
             task,
@@ -1434,7 +1435,39 @@ impl Projects {
             posted_at: stored.posted_at,
             steps,
             marks,
+            dismissed,
         }))
+    }
+
+    /// Marks a finding of the task's story as not an issue, or clears the mark.
+    pub fn set_finding_dismissed(
+        &self,
+        task: TaskId,
+        finding: &str,
+        dismissed: bool,
+    ) -> Result<(), Error> {
+        loop {
+            let stored = lock(&self.store)
+                .story(task)?
+                .ok_or_else(|| Error::Invalid(format!("task {} has no review story", task.0)))?;
+            let parsed: Story = serde_json::from_str(&stored.json)
+                .map_err(|error| Error::Invalid(format!("the stored story is invalid: {error}")))?;
+
+            if !parsed.findings.iter().any(|found| found.id == finding) {
+                return Err(Error::Invalid(format!(
+                    "the story has no finding \"{finding}\""
+                )));
+            }
+
+            let store = lock(&self.store);
+            let current = store.story(task)?;
+            // A new story may have replaced the one that was parsed.
+            if current.is_some_and(|current| {
+                current.posted_at == stored.posted_at && current.json == stored.json
+            }) {
+                return store.set_finding_dismissed(task, finding, dismissed);
+            }
+        }
     }
 
     /// Marks the step of the task's story reviewed with this digest, or clears its mark.

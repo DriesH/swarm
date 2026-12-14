@@ -50,6 +50,12 @@ On Merged, a task can have a story: the code changes told as flows and steps. **
 - Click a step title to open it. An open step shows what happens, its code, its tests and **Mark as reviewed**. Only one step is open.
 - Code shows added and deleted lines with a bar at the left. Code that a reviewed step already shows folds to one row. **Show** opens it.
 - The check on a step, **Mark as reviewed** and `v` all do the same. A step's check resets when its code changes. Step checks do not affect **Approve**.
+- Comment on a line of a step's code the same way as in Files: select the line (click its number or use `↑` `↓`) and press `c`, or use the **+** on the line that shows when you hover the row. `↑` and `↓` move the line cursor through the open step's code. The comment also shows in Files.
+- **Comment** on an open step, or `⇧C`, comments on the whole step. **Comment** on Overview comments on the story. Both show under a **Comments** caption.
+- When a new story drops a step, its comments move to **Outdated** in the left column.
+- All story comments wait as Pending until you press **Request changes**. Replies, **Resolve** and **Delete** work as in Files.
+- A step with a finding has a tag such as **1 finding**. The open step shows the finding above its code, and its lines have a warning tint. **Raise it** opens the comment box with the finding's text. The comment is Pending, so you can edit it first. **Not an issue** folds the finding to one row. **Show** opens it again, and **Undo** takes the mark back.
+- **To decide** on Overview lists the findings you have not raised or dismissed. A finding of a step opens that step. A finding of the story opens in place. **Findings** in the left column opens the next one to decide.
 - Keys: `j` and `k` go to the next and previous step, `o` opens or closes the step, `v` toggles its check, `[` and `]` go to the previous and next flow.
 
 ## Who changed a file

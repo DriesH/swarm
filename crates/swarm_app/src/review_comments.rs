@@ -206,14 +206,14 @@ impl Workspace {
 
     /// The worker that owns the file a comment is on.
     fn comment_owner(&self, comment: &ReviewComment) -> Option<DaemonAgentId> {
+        let anchor = comment.anchor.line()?;
+
         self.data
             .diffs
             .get(&(comment.task, comment.source))?
             .files
             .iter()
-            .find(|file| {
-                file.worktree == comment.anchor.worktree && file.path == comment.anchor.path
-            })
+            .find(|file| file.worktree == anchor.worktree && file.path == anchor.path)
             .and_then(|file| file.agent)
     }
 
@@ -431,7 +431,7 @@ impl Workspace {
 mod tests {
     use std::path::PathBuf;
 
-    use swarm_protocol::{CommentAnchor, CommentState, DiffSide};
+    use swarm_protocol::{CommentAnchor, CommentState, DiffSide, LineAnchor};
 
     use super::*;
 
@@ -441,7 +441,7 @@ mod tests {
             task: DaemonTaskId(1),
             parent: None,
             source: ReviewSource::Live,
-            anchor: CommentAnchor {
+            anchor: CommentAnchor::Line(LineAnchor {
                 worktree: PathBuf::from("/wt"),
                 path: PathBuf::from("a.rs"),
                 side: DiffSide::New,
@@ -449,7 +449,7 @@ mod tests {
                 text: String::new(),
                 before: None,
                 after: None,
-            },
+            }),
             body: body.to_owned(),
             state: CommentState::Pending,
             to: None,

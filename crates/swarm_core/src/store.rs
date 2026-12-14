@@ -11,9 +11,9 @@ use serde::de::DeserializeOwned;
 use swarm_protocol::agent::InboxMessage;
 use swarm_protocol::{
     AgentId, AgentInfo, AgentKind, AgentLifecycle, AgentRole, AgentStatus, BranchSource, Catch,
-    CommentAnchor, CommentId, CommentState, CreateTerminal, MessageId, MessageInfo, MessageKind,
-    NewComment, PrLink, ProjectId, ReviewComment, ReviewMark, StoryMark, TaskId, TaskInfo,
-    TerminalId, TerminalKind,
+    CommentAnchor, CommentId, CommentState, CreateTerminal, DiffSide, LineAnchor, MessageId,
+    MessageInfo, MessageKind, NewComment, PrLink, ProjectId, ReviewComment, ReviewMark, StoryMark,
+    TaskId, TaskInfo, TerminalId, TerminalKind,
 };
 use swarm_term::ExitStatus;
 
@@ -341,6 +341,14 @@ const MIGRATIONS: &[&str] = &[
         step TEXT NOT NULL,
         digest INTEGER NOT NULL,
         PRIMARY KEY (task, step)
+    )",
+    // The step or story a comment is about, as JSON; NULL for a line comment.
+    "ALTER TABLE comments ADD COLUMN step_anchor TEXT",
+    // The findings of a review story the user marked as not an issue.
+    "CREATE TABLE story_dismissals (
+        task INTEGER NOT NULL REFERENCES tasks(id),
+        finding TEXT NOT NULL,
+        PRIMARY KEY (task, finding)
     )",
 ];
 
@@ -781,6 +789,10 @@ impl Store {
                 &format!("DELETE FROM story_marks WHERE task IN ({of_project})"),
                 params![project],
             )?;
+            store.connection.execute(
+                &format!("DELETE FROM story_dismissals WHERE task IN ({of_project})"),
+                params![project],
+            )?;
             // Merges stay: the count outlives the project, and no later task gets an id
             // of a deleted one.
             store
@@ -1045,6 +1057,40 @@ impl Store {
         Ok(())
     }
 
+    /// The findings of the task's story marked as not an issue, sorted.
+    pub fn dismissed_findings(&self, task: TaskId) -> Result<Vec<String>, Error> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT finding FROM story_dismissals WHERE task = ?1 ORDER BY finding")?;
+        let rows = statement.query_map(params![to_row(task.0)?], |row| row.get(0))?;
+
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks the finding as not an issue, or clears the mark.
+    pub fn set_finding_dismissed(
+        &self,
+        task: TaskId,
+        finding: &str,
+        dismissed: bool,
+    ) -> Result<(), Error> {
+        let task = to_row(task.0)?;
+
+        if dismissed {
+            self.connection.execute(
+                "INSERT OR IGNORE INTO story_dismissals (task, finding) VALUES (?1, ?2)",
+                params![task, finding],
+            )?;
+        } else {
+            self.connection.execute(
+                "DELETE FROM story_dismissals WHERE task = ?1 AND finding = ?2",
+                params![task, finding],
+            )?;
+        }
+
+        Ok(())
+    }
+
     /// The viewed and folded marks of a task.
     pub fn review_marks(&self, task: TaskId) -> Result<Vec<ReviewMark>, Error> {
         let mut statement = self.connection.prepare(
@@ -1184,6 +1230,10 @@ impl Store {
             "DELETE FROM story_marks WHERE task = ?1",
             params![to_row(task.0)?],
         )?;
+        self.connection.execute(
+            "DELETE FROM story_dismissals WHERE task = ?1",
+            params![to_row(task.0)?],
+        )?;
 
         let mut changed = Vec::new();
         for mut agent in self.list_agents(task)? {
@@ -1225,6 +1275,10 @@ impl Store {
         )?;
         self.connection.execute(
             "DELETE FROM story_marks WHERE task = ?1",
+            params![to_row(id.0)?],
+        )?;
+        self.connection.execute(
+            "DELETE FROM story_dismissals WHERE task = ?1",
             params![to_row(id.0)?],
         )?;
         self.connection
@@ -1583,26 +1637,44 @@ impl Store {
         state: CommentState,
     ) -> Result<ReviewComment, Error> {
         let created_at = now_millis();
-        let anchor = &comment.anchor;
+
+        // A step comment has no line: the line columns are NOT NULL, so they get
+        // placeholders that are never read back.
+        let (line, step) = match &comment.anchor {
+            CommentAnchor::Line(line) => (line.clone(), None),
+            CommentAnchor::Step(step) => (
+                LineAnchor {
+                    worktree: PathBuf::new(),
+                    path: PathBuf::new(),
+                    side: DiffSide::New,
+                    line: 0,
+                    text: String::new(),
+                    before: None,
+                    after: None,
+                },
+                Some(to_json(step)?),
+            ),
+        };
 
         self.connection.execute(
             "INSERT INTO comments (task, parent, source, worktree, path, side, line, anchor_text,
-                 before_text, after_text, body, state, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                 before_text, after_text, body, state, created_at, step_anchor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 to_row(comment.task.0)?,
                 comment.parent.map(|parent| to_row(parent.0)).transpose()?,
                 to_json(&comment.source)?,
-                anchor.worktree.as_os_str().as_bytes(),
-                anchor.path.as_os_str().as_bytes(),
-                to_json(&anchor.side)?,
-                anchor.line,
-                anchor.text,
-                anchor.before,
-                anchor.after,
+                line.worktree.as_os_str().as_bytes(),
+                line.path.as_os_str().as_bytes(),
+                to_json(&line.side)?,
+                line.line,
+                line.text,
+                line.before,
+                line.after,
                 comment.body,
                 to_json(&state)?,
                 created_at,
+                step,
             ],
         )?;
 
@@ -2126,7 +2198,7 @@ const COMMENT_COLUMNS: &str = "SELECT comments.id, comments.task, comments.paren
     comments.source, comments.worktree, comments.path, comments.side, comments.line,
     comments.anchor_text, comments.before_text, comments.after_text, comments.body,
     comments.state, comments.to_agent, comments.outdated, comments.created_at,
-    comments.sent_at, messages.delivered_at
+    comments.sent_at, messages.delivered_at, comments.step_anchor
     FROM comments LEFT JOIN messages ON messages.id = comments.message";
 
 fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewComment> {
@@ -2139,13 +2211,17 @@ fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewComment> 
     let created_at: i64 = row.get(15)?;
     let sent_at: Option<i64> = row.get(16)?;
     let delivered_at: Option<i64> = row.get(17)?;
+    let step_anchor: Option<String> = row.get(18)?;
 
-    Ok(ReviewComment {
-        id: CommentId(id.unsigned_abs()),
-        task: TaskId(task.unsigned_abs()),
-        parent: parent.map(|parent| CommentId(parent.unsigned_abs())),
-        source: json_column(row, 3)?,
-        anchor: CommentAnchor {
+    let anchor = match step_anchor {
+        Some(json) => CommentAnchor::Step(serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                18,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?),
+        None => CommentAnchor::Line(LineAnchor {
             worktree: PathBuf::from(OsStr::from_bytes(&worktree)),
             path: PathBuf::from(OsStr::from_bytes(&path)),
             side: json_column(row, 6)?,
@@ -2153,7 +2229,15 @@ fn comment_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ReviewComment> 
             text: row.get(8)?,
             before: row.get(9)?,
             after: row.get(10)?,
-        },
+        }),
+    };
+
+    Ok(ReviewComment {
+        id: CommentId(id.unsigned_abs()),
+        task: TaskId(task.unsigned_abs()),
+        parent: parent.map(|parent| CommentId(parent.unsigned_abs())),
+        source: json_column(row, 3)?,
+        anchor,
         body: row.get(11)?,
         state: json_column(row, 12)?,
         to: to.map(|agent| AgentId(agent.unsigned_abs())),
@@ -3350,15 +3434,15 @@ mod tests {
             task,
             parent: None,
             source: swarm_protocol::ReviewSource::Live,
-            anchor: CommentAnchor {
+            anchor: CommentAnchor::Line(LineAnchor {
                 worktree: PathBuf::from("/repo/.worktrees/fix-it"),
                 path: PathBuf::from("api.txt"),
-                side: swarm_protocol::DiffSide::New,
+                side: DiffSide::New,
                 line: 1,
                 text: "one".to_owned(),
                 before: None,
                 after: None,
-            },
+            }),
             body: "Cache it.".to_owned(),
         }
     }
@@ -4080,6 +4164,118 @@ mod tests {
             json,
             agent,
         }
+    }
+
+    fn a_step_comment(task: TaskId, step: Option<&str>, finding: Option<&str>) -> NewComment {
+        NewComment {
+            anchor: CommentAnchor::Step(swarm_protocol::StepAnchor {
+                step: step.map(str::to_owned),
+                title: "Look up the cell".to_owned(),
+                code: vec![swarm_protocol::story::CodeRef {
+                    path: "src/grid.rs".to_owned(),
+                    lines: Some([40, 53]),
+                }],
+                finding: finding.map(str::to_owned),
+            }),
+            ..new_comment(task)
+        }
+    }
+
+    #[test]
+    fn a_step_comment_round_trips() {
+        let (store, task) = store_with_task();
+
+        for (step, finding) in [
+            (Some("s1"), Some("f1")),
+            (Some("s1"), None),
+            (None, Some("f2")),
+            (None, None),
+        ] {
+            let new = a_step_comment(task, step, finding);
+
+            let saved = store.add_comment(&new, CommentState::Pending).expect("add");
+
+            assert_eq!(saved.anchor, new.anchor);
+            assert_eq!(store.comment(saved.id).expect("read"), Some(saved));
+        }
+    }
+
+    #[test]
+    fn a_database_from_before_step_comments_keeps_its_line_comments() {
+        let connection = Connection::open_in_memory().expect("connection");
+        let before = MIGRATIONS.len() - 2;
+        for migration in &MIGRATIONS[..before] {
+            connection.execute_batch(migration).expect("old schema");
+        }
+        connection
+            .pragma_update(None, "user_version", i64::try_from(before).expect("count"))
+            .expect("version");
+        connection
+            .execute(
+                "INSERT INTO projects (path, name, added_at) VALUES ('/repo', 'repo', 1)",
+                [],
+            )
+            .expect("project");
+        connection
+            .execute(
+                "INSERT INTO tasks (project, name, branch, base, worktree, ports, created_at)
+                 VALUES (1, 'old', 'swarm/old', 'main', '/repo/.worktrees/old', '', 1)",
+                [],
+            )
+            .expect("task");
+        connection
+            .execute(
+                "INSERT INTO comments (task, source, worktree, path, side, line, anchor_text,
+                     body, state, created_at)
+                 VALUES (1, '\"Live\"', CAST('/w' AS BLOB), CAST('a.rs' AS BLOB), '\"New\"', 3, 'x', 'Old.', '\"Pending\"', 1)",
+                [],
+            )
+            .expect("comment");
+
+        let store = Store::migrated(connection).expect("migrated");
+
+        let comments = store.task_comments(TaskId(1)).expect("comments");
+        let line = comments[0].anchor.line().expect("a line anchor");
+        assert_eq!((line.line, line.text.as_str()), (3, "x"));
+    }
+
+    #[test]
+    fn dismissed_findings_are_kept_sorted_and_cleared() {
+        let (store, task) = store_with_task();
+
+        store.set_finding_dismissed(task, "b", true).expect("b");
+        store.set_finding_dismissed(task, "a", true).expect("a");
+        store.set_finding_dismissed(task, "a", true).expect("again");
+        assert_eq!(
+            store.dismissed_findings(task).expect("dismissed"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+
+        store
+            .set_finding_dismissed(task, "a", false)
+            .expect("clear");
+        assert_eq!(
+            store.dismissed_findings(task).expect("dismissed"),
+            vec!["b".to_owned()]
+        );
+    }
+
+    #[test]
+    fn deleting_closing_or_removing_a_project_clears_dismissals() {
+        let (store, task) = store_with_task();
+        store.set_finding_dismissed(task, "a", true).expect("a");
+        store.close_task(task).expect("close");
+        assert_eq!(rows(&store, "story_dismissals"), 0);
+
+        let (store, task) = store_with_task();
+        store.set_finding_dismissed(task, "a", true).expect("a");
+        store.delete_task(task).expect("delete");
+        assert_eq!(rows(&store, "story_dismissals"), 0);
+
+        let (store, project, task) = project_with_a_closed_task();
+        store.set_finding_dismissed(task, "a", true).expect("a");
+        store.remove_project(project.id).expect("removed");
+        assert_eq!(rows(&store, "story_dismissals"), 0);
     }
 
     #[test]

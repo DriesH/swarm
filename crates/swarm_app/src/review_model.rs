@@ -9,12 +9,14 @@ use std::rc::Rc;
 
 use gpui::SharedString;
 use swarm_protocol::story::{
-    CodeRef, Flow as StoryFlow, Lane as StoryLane, OtherChange, Step as StoryStep, Story, TestRef,
+    CodeRef, Finding, Flow as StoryFlow, Lane as StoryLane, OtherChange, Step as StoryStep, Story,
+    TestRef,
 };
 use swarm_protocol::{
     AgentId as DaemonAgentId, CommentAnchor, CommentEvent, CommentId, CommentState, DiffHunk,
-    DiffLine, DiffLineKind, DiffSide, DiffStat, FileChange, FileDiff, Fold, NewComment,
-    ReviewComment, ReviewSource, StoryBlock, StoryMark, StoryStepCode, StoryView, TaskDiff, TaskId,
+    DiffLine, DiffLineKind, DiffSide, DiffStat, FileChange, FileDiff, Fold, LineAnchor, NewComment,
+    ReviewComment, ReviewSource, StepAnchor, StoryBlock, StoryMark, StoryStepCode, StoryView,
+    TaskDiff, TaskId,
 };
 
 use crate::model::AgentKind;
@@ -802,8 +804,21 @@ pub(crate) fn anchor_for(
     hunk: usize,
     line: usize,
     side: DiffSide,
-) -> Option<CommentAnchor> {
+) -> Option<LineAnchor> {
     let data = file.hunks.get(hunk)?;
+
+    hunk_anchor(&file.worktree, &file.path, data, line, side)
+}
+
+/// Like [`anchor_for`], for a line of a hunk that does not come from a file's diff, such
+/// as a hunk of a story's code.
+pub(crate) fn hunk_anchor(
+    worktree: &Path,
+    path: &Path,
+    data: &DiffHunk,
+    line: usize,
+    side: DiffSide,
+) -> Option<LineAnchor> {
     let current = data.lines.get(line)?;
 
     if !on_side(current.kind, side) {
@@ -826,9 +841,9 @@ pub(crate) fn anchor_for(
         .iter()
         .position(|other| std::ptr::eq(*other, current))?;
 
-    Some(CommentAnchor {
-        worktree: file.worktree.clone(),
-        path: file.path.clone(),
+    Some(LineAnchor {
+        worktree: worktree.to_path_buf(),
+        path: path.to_path_buf(),
         side,
         line: number,
         text: current.text.clone(),
@@ -865,7 +880,7 @@ pub(crate) fn find_line(file: &FileDiff, side: DiffSide, number: u32) -> Option<
 /// The number of the line an anchor sits on now, among the lines of its side that the
 /// diff shows. Same rule as the daemon: equal text, one point for an equal line before
 /// and one after, and the nearest to the old number on a tie.
-pub(crate) fn refind_line(file: &FileDiff, anchor: &CommentAnchor) -> Option<u32> {
+pub(crate) fn refind_line(file: &FileDiff, anchor: &LineAnchor) -> Option<u32> {
     // Equal neighbors, then nearest to the old number, then the earlier line.
     type Rank = (u8, Reverse<u32>, Reverse<u32>);
 
@@ -954,7 +969,10 @@ pub(crate) fn place_threads(
             continue;
         }
 
-        let key = (comment.anchor.worktree.clone(), comment.anchor.path.clone());
+        let Some(anchor) = comment.anchor.line() else {
+            continue;
+        };
+        let key = (anchor.worktree.clone(), anchor.path.clone());
         let Some(file) = files.get(&key).copied() else {
             continue;
         };
@@ -967,7 +985,7 @@ pub(crate) fn place_threads(
         } else {
             diff.files
                 .get(file)
-                .and_then(|data| find_line(data, comment.anchor.side, comment.anchor.line))
+                .and_then(|data| find_line(data, anchor.side, anchor.line))
         };
         let place = if folded {
             Place::Folded
@@ -978,7 +996,7 @@ pub(crate) fn place_threads(
         threads.push(Thread {
             root,
             file,
-            side: comment.anchor.side,
+            side: anchor.side,
             place,
         });
     }
@@ -1306,7 +1324,10 @@ fn find_file<'a>(diff: &'a TaskDiff, name: &str) -> Option<(usize, &'a FileDiff)
 }
 
 /// Sample comments for the sample task: a pending one and a deleted-side one on Merged;
-/// a sent thread with a reply, a resolved thread and an outdated comment on Live.
+/// a sent thread with a reply, a resolved thread and an outdated comment on Live. The
+/// story has a pending line comment on the code of its second step, a pending comment on
+/// that step and one on the story, and a sent comment on a step the story lost.
+#[expect(clippy::too_many_lines, reason = "a table of sample data")]
 pub(crate) fn sample_comments(
     live: &TaskDiff,
     merged: &TaskDiff,
@@ -1353,7 +1374,7 @@ pub(crate) fn sample_comments(
             1,
             None,
             ReviewSource::Merged,
-            anchor,
+            CommentAnchor::Line(anchor),
             "Cache shaped lines per row and only reshape dirty rows. A full reshape every frame will hurt at `200\u{d7}60`.",
             CommentState::Pending,
             300_000,
@@ -1365,7 +1386,7 @@ pub(crate) fn sample_comments(
             2,
             None,
             ReviewSource::Merged,
-            anchor,
+            CommentAnchor::Line(anchor),
             "Why not a ring buffer here?",
             CommentState::Pending,
             120_000,
@@ -1377,7 +1398,7 @@ pub(crate) fn sample_comments(
             3,
             None,
             ReviewSource::Live,
-            anchor.clone(),
+            CommentAnchor::Line(anchor.clone()),
             "Cache shaped lines per row and only reshape dirty rows. A full reshape every frame will hurt at `200\u{d7}60`.",
             CommentState::Sent,
             41_000,
@@ -1386,7 +1407,7 @@ pub(crate) fn sample_comments(
             4,
             Some(3),
             ReviewSource::Live,
-            anchor,
+            CommentAnchor::Line(anchor),
             "Also check `dirty.contains` after a resize.",
             CommentState::Sent,
             20_000,
@@ -1398,7 +1419,7 @@ pub(crate) fn sample_comments(
             5,
             None,
             ReviewSource::Live,
-            anchor,
+            CommentAnchor::Line(anchor),
             "Rename `cell_0` to something that says what it holds.",
             CommentState::Resolved,
             900_000,
@@ -1406,7 +1427,7 @@ pub(crate) fn sample_comments(
     }
 
     if let Some((_, file)) = find(live, "pty.rs") {
-        let anchor = CommentAnchor {
+        let anchor = LineAnchor {
             worktree: file.worktree.clone(),
             path: file.path.clone(),
             side: DiffSide::New,
@@ -1419,7 +1440,7 @@ pub(crate) fn sample_comments(
             6,
             None,
             ReviewSource::Live,
-            anchor,
+            CommentAnchor::Line(anchor),
             "Drop the `take` here, the buffer is reused.",
             CommentState::Sent,
             600_000,
@@ -1428,6 +1449,114 @@ pub(crate) fn sample_comments(
         outdated.outdated = true;
         comments.push(outdated);
     }
+
+    let story: Option<Story> = serde_json::from_str(&sample_story(task).json).ok();
+    let step = story
+        .as_ref()
+        .and_then(|story| story.flows.first())
+        .and_then(|flow| flow.steps.get(1));
+
+    let added = find(merged, "src/grid.rs").and_then(|(_, file)| {
+        let hunk = file.hunks.first()?;
+        let added = hunk
+            .lines
+            .iter()
+            .position(|line| line.kind == DiffLineKind::Added)?;
+
+        anchor_for(file, 0, added, DiffSide::New)
+    });
+    if let Some(anchor) = added {
+        comments.push(made(
+            7,
+            None,
+            ReviewSource::Merged,
+            CommentAnchor::Line(anchor),
+            "Is `column + 3` always inside the grid?",
+            CommentState::Pending,
+            90_000,
+        ));
+    }
+
+    if let Some(step) = step {
+        comments.push(made(
+            8,
+            None,
+            ReviewSource::Merged,
+            CommentAnchor::Step(StepAnchor {
+                step: Some(step.id.clone()),
+                title: step.title.clone(),
+                code: step.code.clone(),
+                finding: None,
+            }),
+            "Say what happens past the last column, not only past the last row.",
+            CommentState::Pending,
+            60_000,
+        ));
+    }
+
+    if let Some(story) = &story {
+        comments.push(made(
+            9,
+            None,
+            ReviewSource::Merged,
+            CommentAnchor::Step(StepAnchor {
+                step: None,
+                title: story.title.clone(),
+                code: Vec::new(),
+                finding: None,
+            }),
+            "Add a line on how a resize reaches the cache.",
+            CommentState::Pending,
+            30_000,
+        ));
+    }
+
+    let raised = story.as_ref().and_then(|story| {
+        let finding = story
+            .findings
+            .iter()
+            .find(|finding| finding.id == "pty-partial-read")?;
+        let step = story
+            .flows
+            .iter()
+            .flat_map(|flow| &flow.steps)
+            .find(|step| Some(&step.id) == finding.step.as_ref())?;
+
+        Some((finding.clone(), step.clone()))
+    });
+    if let Some((finding, step)) = raised {
+        comments.push(made(
+            11,
+            None,
+            ReviewSource::Merged,
+            CommentAnchor::Step(StepAnchor {
+                step: Some(step.id),
+                title: step.title,
+                code: finding.code.clone(),
+                finding: Some(finding.id.clone()),
+            }),
+            &format!("{}\n\n{}", finding.title, finding.body),
+            CommentState::Pending,
+            20_000,
+        ));
+    }
+
+    let mut lost = made(
+        10,
+        None,
+        ReviewSource::Merged,
+        CommentAnchor::Step(StepAnchor {
+            step: Some("trim-cache".to_owned()),
+            title: "Trim the cache on resize".to_owned(),
+            code: Vec::new(),
+            finding: None,
+        }),
+        "Trim only the rows that left the screen.",
+        CommentState::Sent,
+        700_000,
+    );
+    lost.outdated = true;
+    comments.push(lost);
 
     comments
 }
@@ -1900,6 +2029,53 @@ pub(crate) fn sample_story(task: TaskId) -> StoryView {
         ],
     );
 
+    let flagged = codes
+        .get(1)
+        .and_then(|code| code.blocks.first())
+        .map(|block| {
+            let added = added_lines(block);
+            let first = added.first().copied().unwrap_or(1);
+            let last = added.get(2).copied().unwrap_or(first);
+
+            CodeRef {
+                path: block.path.clone(),
+                lines: Some([first, last]),
+            }
+        });
+    let findings = vec![
+        Finding {
+            id: "edge-read".to_owned(),
+            title: "A cell past the edge reads one column too far".to_owned(),
+            body: "At the edge, `column + 3` points past the **last column**. Check the bound before the read.".to_owned(),
+            step: Some("lookup-cell".to_owned()),
+            code: flagged.into_iter().collect(),
+        },
+        Finding {
+            id: "cache-grows".to_owned(),
+            title: "The glyph cache never shrinks".to_owned(),
+            body: "A long session keeps every shaped line. Drop the oldest entries past a limit.".to_owned(),
+            step: Some("cache-glyphs".to_owned()),
+            code: vec![CodeRef {
+                path: format!("{term}/font.rs"),
+                lines: None,
+            }],
+        },
+        Finding {
+            id: "pty-partial-read".to_owned(),
+            title: "One read can return fewer bytes than the shell wrote".to_owned(),
+            body: "Read in a loop until the buffer is empty, or a frame can paint half a line.".to_owned(),
+            step: Some("read-pty".to_owned()),
+            code: Vec::new(),
+        },
+        Finding {
+            id: "resize-test".to_owned(),
+            title: "No test resizes the grid to a smaller size".to_owned(),
+            body: "A smaller grid drops rows. Add a test that the cache trims them.".to_owned(),
+            step: None,
+            code: Vec::new(),
+        },
+    ];
+
     let story = Story {
         title: "Terminal renderer".to_owned(),
         overview: "The terminal paints **cells** from a grid.\n\n- Glyphs are cached.\n- The theme has tokens.".to_owned(),
@@ -1919,7 +2095,7 @@ pub(crate) fn sample_story(task: TaskId) -> StoryView {
                 reason: "Manifest".to_owned(),
             },
         ],
-        findings: Vec::new(),
+        findings,
     };
 
     let marks = [0, 7]
@@ -1939,7 +2115,30 @@ pub(crate) fn sample_story(task: TaskId) -> StoryView {
         posted_at: 0,
         steps: codes,
         marks,
+        dismissed: vec!["cache-grows".to_owned()],
     }
+}
+
+/// The new-side numbers of the added lines of a block's first hunk.
+fn added_lines(block: &StoryBlock) -> Vec<u32> {
+    let Some(hunk) = block.hunks.first() else {
+        return Vec::new();
+    };
+    let mut new = hunk.new_start;
+    let mut added = Vec::new();
+
+    for line in &hunk.lines {
+        match line.kind {
+            DiffLineKind::Context => new += 1,
+            DiffLineKind::Added => {
+                added.push(new);
+                new += 1;
+            }
+            DiffLineKind::Deleted | DiffLineKind::NoNewline => {}
+        }
+    }
+
+    added
 }
 
 /// One step of [`sample_story`].
@@ -2964,7 +3163,7 @@ mod tests {
             task: TaskId(1),
             parent: None,
             source: ReviewSource::Merged,
-            anchor: CommentAnchor {
+            anchor: CommentAnchor::Line(LineAnchor {
                 worktree: PathBuf::from("/wt"),
                 path: PathBuf::from("a.rs"),
                 side,
@@ -2972,7 +3171,7 @@ mod tests {
                 text: String::new(),
                 before: None,
                 after: None,
-            },
+            }),
             body: format!("comment {id}"),
             state,
             to: None,
@@ -3131,7 +3330,9 @@ mod tests {
         let mut live = comment(1, DiffSide::New, 21, CommentState::Sent);
         live.source = ReviewSource::Live;
         let mut elsewhere = comment(2, DiffSide::New, 21, CommentState::Sent);
-        elsewhere.anchor.path = PathBuf::from("other.rs");
+        if let CommentAnchor::Line(anchor) = &mut elsewhere.anchor {
+            anchor.path = PathBuf::from("other.rs");
+        }
         let mut reply = comment(3, DiffSide::New, 21, CommentState::Sent);
         reply.parent = Some(CommentId(9));
 
@@ -3200,8 +3401,8 @@ mod tests {
         );
     }
 
-    fn anchored(side: DiffSide, line: u32, text: &str, around: (&str, &str)) -> CommentAnchor {
-        CommentAnchor {
+    fn anchored(side: DiffSide, line: u32, text: &str, around: (&str, &str)) -> LineAnchor {
+        LineAnchor {
             worktree: PathBuf::from("/wt"),
             path: PathBuf::from("a.rs"),
             side,
@@ -3407,7 +3608,7 @@ mod tests {
                 .iter()
                 .filter(|c| c.state == CommentState::Pending)
                 .count(),
-            2
+            6
         );
     }
 
@@ -3427,5 +3628,37 @@ mod tests {
             [7, 4, 3]
         );
         assert_eq!(model.progress(), (2, 14));
+    }
+
+    #[test]
+    fn the_sample_finding_lines_hold_an_added_line_of_their_block() {
+        let story = sample_story(TaskId(0));
+        let model = crate::story_model::StoryModel::new(Rc::new(story), &[]).expect("it matches");
+        let lines = model.finding_lines(1, 0);
+        let block = &model.code(1).expect("the step has code").blocks[0];
+
+        assert_eq!(lines.len(), 1);
+        assert!(
+            added_lines(block)
+                .iter()
+                .any(|line| (lines[0].0..=lines[0].1).contains(line))
+        );
+    }
+
+    #[test]
+    fn two_sample_findings_are_to_decide() {
+        let story = sample_story(TaskId(0));
+        let comments = sample_comments(
+            &sample_diff(TaskId(0), ReviewSource::Live, [DaemonAgentId(0); 3]),
+            &sample_diff(TaskId(0), ReviewSource::Merged, [DaemonAgentId(0); 3]),
+            [DaemonAgentId(0); 3],
+            1_000_000,
+        );
+        let dismissed = story.dismissed.clone();
+        let mut model =
+            crate::story_model::StoryModel::new(Rc::new(story), &[]).expect("it matches");
+        model.set_decisions(crate::story_model::Decisions::new(&dismissed, &comments));
+
+        assert_eq!(model.to_decide().len(), 2);
     }
 }

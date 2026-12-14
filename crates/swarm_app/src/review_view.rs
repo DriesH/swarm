@@ -38,9 +38,9 @@ use crate::review_model::{
     LoadKey, Marks, Note, Row, Side, Thread, build_rows, count_comments, file_infos, is_folded,
     plural, sample_lines, thousands, visible_files, worktree_count,
 };
-use crate::story_model::PendingMark;
 #[cfg(test)]
 use crate::story_model::StoryModel;
+use crate::story_model::{PendingDismissal, PendingMark, PendingSave};
 use crate::workspace::{View, Workspace};
 use swarm_ui::a11y::accessible;
 
@@ -109,6 +109,8 @@ pub(crate) struct ReviewInput {
     pub story: Option<Rc<StoryView>>,
     /// The checks of the steps of the story.
     pub story_marks: Rc<[StoryMark]>,
+    /// The findings of the story that the user marked as not an issue.
+    pub story_dismissed: Rc<[String]>,
     /// The story read finished, with a story or without: Story and Files can be chosen.
     pub story_read: bool,
 }
@@ -370,7 +372,8 @@ impl ReviewView {
             self.after_card_change();
         }
 
-        self.story.sync(&input);
+        let notes = self.story_notes();
+        self.story.sync(&input, &notes);
         self.apply_jump(&input);
         self.sync_clock(cx);
         cx.notify();
@@ -888,6 +891,7 @@ impl ReviewView {
         let anchor = self.top_anchor();
 
         self.rebuild_rows(anchor);
+        self.story_refresh();
     }
 
     pub(crate) fn select_file(&mut self, file: usize, cx: &mut Context<Self>) {
@@ -2321,45 +2325,30 @@ fn comment_label(side: DiffSide, number: u32) -> String {
     format!("Comment on {} line {number}", side_word(side))
 }
 
-/// A line number that moves the line cursor to its line when clicked.
+/// A line number that runs `on_pick` when clicked.
 fn pick_cell(
     id: (&'static str, usize),
-    number: u32,
-    right_padding: f32,
-    colors: &ThemeColors,
-    ctx: &LineCtx,
-    side: DiffSide,
+    cell: Div,
+    label: String,
+    on_pick: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let view = ctx.view.clone();
-    let pos = ctx.pos(side);
-
-    number_cell(number, right_padding, colors)
-        .id(id)
+    cell.id(id)
         .debug_selector(move || format!("{}-{}", id.0, id.1))
         .role(Role::Button)
-        .aria_label(select_label(side, number))
+        .aria_label(label)
         .cursor_pointer()
-        .on_click(move |_, window, cx| {
-            let handle = view.read(cx).body_focus.clone();
-
-            window.focus(&handle, cx);
-            view.update(cx, |this, cx| this.set_cursor(pos, cx));
-        })
+        .on_click(move |_, window, cx| on_pick(window, cx))
 }
 
 /// The **+** in a line's gutter: it shows while the row is hovered, at the right edge of
 /// the gutter, which is `gutter` wide.
 fn add_button(
     id: (&'static str, usize),
-    ctx: &LineCtx,
-    side: DiffSide,
-    number: u32,
+    label: String,
     group: &SharedString,
     gutter: f32,
+    on_add: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let view = ctx.view.clone();
-    let pos = ctx.pos(side);
-
     div()
         .absolute()
         .top_0()
@@ -2368,17 +2357,61 @@ fn add_button(
         .flex()
         .items_center()
         .child(
-            IconButton::new(id, IconName::Plus, comment_label(side, number))
+            IconButton::new(id, IconName::Plus, label)
                 .size(IconButtonSize::XSmall)
                 .style(IconButtonStyle::Filled)
                 .debug_selector(move || format!("{}-{}", id.0, id.1))
                 .reveal_with_group(group.clone())
                 .skip_tab_stop()
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.open_composer(pos, cx));
-                }),
+                .on_click(move |_, window, cx| on_add(window, cx)),
         )
         .into_any_element()
+}
+
+impl LineCtx {
+    /// A line number of Files that moves the line cursor to its line when clicked.
+    fn pick(
+        &self,
+        id: (&'static str, usize),
+        number: u32,
+        right_padding: f32,
+        colors: &ThemeColors,
+        side: DiffSide,
+    ) -> Stateful<Div> {
+        let (view, pos) = (self.view.clone(), self.pos(side));
+
+        pick_cell(
+            id,
+            number_cell(number, right_padding, colors),
+            select_label(side, number),
+            move |window, cx| {
+                let handle = view.read(cx).body_focus.clone();
+
+                window.focus(&handle, cx);
+                view.update(cx, |this, cx| this.set_cursor(pos, cx));
+            },
+        )
+    }
+
+    /// The **+** of a line of Files.
+    fn add(
+        &self,
+        id: (&'static str, usize),
+        side: DiffSide,
+        number: u32,
+        group: &SharedString,
+        gutter: f32,
+    ) -> AnyElement {
+        let (view, pos) = (self.view.clone(), self.pos(side));
+
+        add_button(
+            id,
+            comment_label(side, number),
+            group,
+            gutter,
+            move |_, cx| view.update(cx, |this, cx| this.open_composer(pos, cx)),
+        )
+    }
 }
 
 fn unified_line(
@@ -2421,12 +2454,14 @@ fn unified_row(
     let (code_color, code) = code_child(line, side, number, ctx, (text_color, colors));
 
     let old_cell = if commentable && old > 0 {
-        pick_cell(("review-old", index), old, 6., colors, ctx, DiffSide::Old).into_any_element()
+        ctx.pick(("review-old", index), old, 6., colors, DiffSide::Old)
+            .into_any_element()
     } else {
         number_cell(old, 6., colors).into_any_element()
     };
     let new_cell = if commentable && new > 0 {
-        pick_cell(("review-new", index), new, 10., colors, ctx, DiffSide::New).into_any_element()
+        ctx.pick(("review-new", index), new, 10., colors, DiffSide::New)
+            .into_any_element()
     } else {
         number_cell(new, 10., colors).into_any_element()
     };
@@ -2465,9 +2500,8 @@ fn unified_row(
                 .child(code),
         )
         .when(commentable, |row| {
-            row.child(add_button(
+            row.child(ctx.add(
                 ("review-add", index),
-                ctx,
                 side,
                 number,
                 &group,
@@ -2545,12 +2579,11 @@ fn split_line(
                 let (code_color, code) =
                     code_child(line, diff_side, number, ctx, (text_color, colors));
                 let cell = if commentable {
-                    pick_cell(
+                    ctx.pick(
                         ("review-pick", index * 2 + position),
                         number,
                         6.,
                         colors,
-                        ctx,
                         diff_side,
                     )
                     .into_any_element()
@@ -2587,7 +2620,7 @@ fn split_line(
                             .child(code),
                     )
                     .when(commentable, |half| {
-                        half.child(add_button(
+                        half.child(ctx.add(
                             (
                                 if position == 0 {
                                     "review-add-old"
@@ -2596,7 +2629,6 @@ fn split_line(
                                 },
                                 index,
                             ),
-                            ctx,
                             diff_side,
                             number,
                             &group,
@@ -2807,6 +2839,7 @@ impl Workspace {
     /// A worker posted a story: reads it again when the app has read it, or is reading it.
     pub(crate) fn story_changed(&mut self, id: swarm_protocol::TaskId, cx: &mut Context<Self>) {
         self.story_sync.failed.remove(&id);
+        self.forget_comment_listing();
 
         if self.story_sync.is_reading(id) {
             self.story_sync.again.insert(id);
@@ -2817,9 +2850,7 @@ impl Workspace {
         cx.notify();
     }
 
-    /// Sets or clears the reviewed check of a story step. The story changes at once. One
-    /// save runs per task; a check made meanwhile goes after it. A failure reads the story
-    /// again.
+    /// Sets or clears the reviewed check of a story step. The story changes at once.
     pub(crate) fn set_story_mark(
         &mut self,
         task: TaskId,
@@ -2828,22 +2859,42 @@ impl Workspace {
         reviewed: bool,
         cx: &mut Context<Self>,
     ) {
-        let Some(id) = self.data.diff_id(task) else {
-            return;
-        };
-        let connected = self.daemon.as_ref().is_some_and(Client::is_connected);
-        let sample = self.source == crate::workspace::DataSource::Sample;
-        // Without a daemon the screen would show a check nobody stores.
-        if !connected && !sample {
-            return;
-        }
-
         let mark = PendingMark {
             step,
             digest,
             reviewed,
         };
-        if !self.data.mark_story(id, &mark) {
+
+        self.change_story(task, mark.into(), cx);
+    }
+
+    /// Marks a story finding as not an issue, or takes the mark back. The story changes
+    /// at once.
+    pub(crate) fn set_finding_dismissed(
+        &mut self,
+        task: TaskId,
+        finding: String,
+        dismissed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let dismissal = PendingDismissal { finding, dismissed };
+
+        self.change_story(task, dismissal.into(), cx);
+    }
+
+    /// Shows a change of the story at once and saves it. One save runs per task; a change
+    /// made meanwhile goes after it. A failure reads the story again.
+    fn change_story(&mut self, task: TaskId, save: PendingSave, cx: &mut Context<Self>) {
+        let Some(id) = self.data.diff_id(task) else {
+            return;
+        };
+        let connected = self.daemon.as_ref().is_some_and(Client::is_connected);
+        let sample = self.source == crate::workspace::DataSource::Sample;
+        // Without a daemon the screen would show a change nobody stores.
+        if !connected && !sample {
+            return;
+        }
+        if !self.data.change_story(id, &save) {
             return;
         }
         cx.notify();
@@ -2852,27 +2903,34 @@ impl Workspace {
             return;
         }
 
-        self.story_sync.queue(id, mark);
-        self.save_next_story_mark(id, cx);
+        self.story_sync.queue(id, save);
+        self.save_next_story_change(id, cx);
     }
 
-    /// Sends the next wanted check of a task, unless a save is running.
-    fn save_next_story_mark(&mut self, id: swarm_protocol::TaskId, cx: &mut Context<Self>) {
+    /// Sends the next wanted change of a task, unless a save is running.
+    fn save_next_story_change(&mut self, id: swarm_protocol::TaskId, cx: &mut Context<Self>) {
         let Some(client) = self.daemon.clone().filter(Client::is_connected) else {
             self.story_sync.end_save(id, true);
             return;
         };
-        let Some(mark) = self.story_sync.begin_save(id) else {
+        let Some(save) = self.story_sync.begin_save(id) else {
             return;
         };
 
-        // A read that is on its way may not hold this check.
+        // A read that is on its way may not hold this change.
         if self.story_sync.is_reading(id) {
             self.story_sync.again.insert(id);
         }
 
         let saving = cx.background_spawn(async move {
-            client.set_story_mark(id, &mark.step, mark.digest, mark.reviewed)
+            match save {
+                PendingSave::Mark(mark) => {
+                    client.set_story_mark(id, &mark.step, mark.digest, mark.reviewed)
+                }
+                PendingSave::Dismissal(dismissal) => {
+                    client.set_finding_dismissed(id, &dismissal.finding, dismissal.dismissed)
+                }
+            }
         });
 
         cx.spawn(async move |this, cx| {
@@ -2881,11 +2939,11 @@ impl Workspace {
                 let failed = result.is_err();
 
                 if let Err(error) = result {
-                    log::warn!("cannot save the story mark: {error}");
+                    log::warn!("cannot save the story change: {error}");
                 }
                 workspace.story_sync.end_save(id, failed);
 
-                // A read that began during the save may not hold the check.
+                // A read that began during the save may not hold the change.
                 if workspace.story_sync.is_reading(id) {
                     workspace.story_sync.again.insert(id);
                 } else if failed {
@@ -2893,12 +2951,12 @@ impl Workspace {
                 }
 
                 if !failed {
-                    workspace.save_next_story_mark(id, cx);
+                    workspace.save_next_story_change(id, cx);
                 }
             });
 
             if let Err(error) = updated {
-                log::debug!("the window closed before the story mark was saved: {error}");
+                log::debug!("the window closed before the story change was saved: {error}");
             }
         })
         .detach();
@@ -2999,6 +3057,7 @@ impl Workspace {
                 .story(task)
                 .filter(|_| source == ReviewSource::Merged),
             story_marks: self.data.story_marks(task),
+            story_dismissed: self.data.story_dismissed(task),
             story_read: self.story_sync.loaded.contains(&id)
                 || self.story_sync.failed.contains(&id)
                 || self.data.stories.contains_key(&id),
@@ -3243,7 +3302,7 @@ pub(crate) fn short(message: &str) -> SharedString {
 #[cfg(test)]
 mod tests {
     use gpui::{Entity, Modifiers, MouseButton, TestAppContext, VisualTestContext};
-    use swarm_protocol::{DiffHunk, DiffLine, Fold, StoryMark, StoryView};
+    use swarm_protocol::{CommentAnchor, DiffHunk, DiffLine, Fold, StoryMark, StoryView};
 
     use super::*;
     use crate::actions;
@@ -4698,7 +4757,7 @@ mod tests {
                 task: swarm_protocol::TaskId(0),
                 parent: None,
                 source: ReviewSource::Merged,
-                anchor,
+                anchor: CommentAnchor::Line(anchor),
                 body: "Is this bump needed?".to_owned(),
                 state: swarm_protocol::CommentState::Sent,
                 to: None,
@@ -7005,6 +7064,16 @@ mod tests {
 
                 Some(Event::Done { call })
             }
+            Request::SetFindingDismissed {
+                call,
+                finding,
+                dismissed,
+                ..
+            } => {
+                sent.send((finding, dismissed)).ok();
+
+                Some(Event::Done { call })
+            }
             _ => None,
         });
         let (workspace, cx, _client) = real_task_workspace(&socket, cx);
@@ -7087,6 +7156,42 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_story_changed_event_lists_the_comments_again(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, _marked) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        workspace.update(cx, |workspace, _| {
+            workspace.comments_listed =
+                Some((swarm_protocol::TaskId(7), ReviewSource::Merged, None));
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.story_changed(swarm_protocol::TaskId(7), cx);
+        });
+
+        assert!(workspace.read_with(cx, |workspace, _| workspace.comments_listed.is_none()));
+    }
+
+    #[gpui::test]
+    fn story_marking_a_step_keeps_the_scroll_place_inside_its_code(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let rows = review.read_with(cx, |review, _| review.story_row_items());
+        cx.simulate_resize(gpui::size(px(1400.), px(400.)));
+        review.read_with(cx, |review, _| review.story_scroll_to(rows[2]));
+        redraw(cx);
+        let before = review.read_with(cx, |review, _| review.story_scroll_top());
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_story_mark(TaskId(0), "lookup-cell".to_owned(), 5, true, cx);
+        });
+        redraw(cx);
+        let after = review.read_with(cx, |review, _| review.story_scroll_top());
+
+        assert_eq!(before.item_ix, rows[2]);
+        assert_eq!(after.item_ix, before.item_ix);
+    }
+
+    #[gpui::test]
     fn setting_a_story_mark_updates_the_story_at_once(cx: &mut TestAppContext) {
         let (workspace, cx, _reads, marked) = story_workspace(ReviewSource::Merged, unmarked, cx);
         crate::daemon::tests::wait_until(cx, |cx| {
@@ -7151,7 +7256,7 @@ mod tests {
 
             workspace
                 .data
-                .mark_story(swarm_protocol::TaskId(7), &pending);
+                .change_story(swarm_protocol::TaskId(7), &pending.clone().into());
             workspace
                 .story_sync
                 .queue(swarm_protocol::TaskId(7), pending);
@@ -7531,6 +7636,7 @@ mod tests {
         let (workspace, cx) = setup(cx);
         let review = story_open(&workspace, cx);
         story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
         cx.simulate_keystrokes("j o");
         let folded = review.read_with(cx, |review, _| review.story_has_fold());
         review.update(cx, |review, _| review.story_scroll_to_fold());
@@ -7554,7 +7660,7 @@ mod tests {
         assert_eq!(role, Some(Role::ListItem));
         assert_eq!(
             label.as_deref(),
-            Some("Step 2 of 7, Look up the cell, App, changed, not reviewed")
+            Some("Step 2 of 7, Look up the cell, App, changed, not reviewed, 1 finding")
         );
         assert_eq!(selected, Some(false));
     }
@@ -7831,5 +7937,790 @@ mod tests {
             "{stops:?}"
         );
         assert_named(&stops);
+    }
+
+    /// Opens flow 1 with its second step open, in a window tall enough to show all of it.
+    fn story_step_open(review: &Entity<ReviewView>, cx: &mut VisualTestContext) {
+        story_flow(review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        cx.simulate_keystrokes("j o");
+        redraw(cx);
+    }
+
+    fn row_pick(item: usize) -> &'static str {
+        Box::leak(format!("story-pick-{item}").into_boxed_str())
+    }
+
+    fn row_add(item: usize) -> &'static str {
+        Box::leak(format!("story-add-{item}").into_boxed_str())
+    }
+
+    fn thread_of(id: CommentId) -> &'static str {
+        Box::leak(format!("comment-thread-{}", id.0).into_boxed_str())
+    }
+
+    fn type_and_add(text: &str, cx: &mut VisualTestContext) {
+        cx.simulate_input(text);
+        click("comment-submit", cx);
+        cx.run_until_parked();
+        redraw(cx);
+    }
+
+    fn newest_comment(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> ReviewComment {
+        comments_of(workspace, cx)
+            .into_iter()
+            .max_by_key(|comment| comment.id.0)
+            .expect("the sample has comments")
+    }
+
+    #[gpui::test]
+    fn c_on_a_story_code_row_opens_the_box_with_the_anchor_of_that_row(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+
+        cx.simulate_keystrokes("c");
+        redraw(cx);
+        let edge = review.read_with(cx, |review, _| review.composer_anchor());
+        cx.simulate_keystrokes("escape");
+
+        let deleted = review.read_with(cx, |review, _| review.story_row_of(DiffLineKind::Deleted));
+        click(row_pick(deleted.expect("the step has a deleted row")), cx);
+        cx.simulate_keystrokes("c");
+        redraw(cx);
+        let old = review.read_with(cx, |review, _| review.composer_anchor());
+
+        let Some(CommentAnchor::Line(edge)) = edge else {
+            panic!("no line box on the first row: {edge:?}");
+        };
+        assert_eq!(edge.path, PathBuf::from("crates/swarm-term/src/grid.rs"));
+        assert_eq!(
+            edge.worktree,
+            PathBuf::from("/work/swarm/terminal-renderer")
+        );
+        assert_eq!((edge.side, edge.line), (DiffSide::New, 40));
+        assert_eq!(
+            edge.text,
+            "        let cell_0 = grid.cell(row, column + 0);"
+        );
+        assert_eq!(edge.before, None);
+        assert_eq!(
+            edge.after.as_deref(),
+            Some("        let cell_1 = grid.cell(row, column + 1);")
+        );
+
+        let Some(CommentAnchor::Line(old)) = old else {
+            panic!("no line box on the deleted row: {old:?}");
+        };
+        assert_eq!((old.side, old.line), (DiffSide::Old, 43));
+        assert_eq!(old.text, "        paint_cell(cell_0, cx);");
+    }
+
+    #[gpui::test]
+    fn a_line_comment_made_in_the_story_waits_as_pending_and_shows_in_story_and_files(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let before = review.read_with(cx, |review, _| review.story_thread_items().0);
+        let pending = count_comments(&comments_of(&workspace, cx)).pending;
+
+        cx.simulate_keystrokes("c");
+        redraw(cx);
+        let under_row = review.read_with(cx, |review, _| review.story_has_box_row());
+        type_and_add("Why this first?", cx);
+        let made = newest_comment(&workspace, cx);
+        let after = review.read_with(cx, |review, _| review.story_thread_items().0);
+        let closed = !review.read_with(cx, |review, _| review.composer_is_open());
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+        redraw(cx);
+        let in_files = review.read_with(cx, |review, _| review.thread_places().len());
+
+        assert!(under_row, "the box has no row under its line");
+        assert!(closed);
+        assert_eq!(
+            count_comments(&comments_of(&workspace, cx)).pending,
+            pending + 1
+        );
+        assert_eq!(
+            (made.state, made.source, made.body.as_str()),
+            (
+                swarm_protocol::CommentState::Pending,
+                ReviewSource::Merged,
+                "Why this first?"
+            )
+        );
+        assert_eq!(after, before + 1);
+        assert!(in_files >= 3, "the comment is not in Files");
+    }
+
+    #[gpui::test]
+    fn the_up_and_down_keys_move_the_story_line_cursor_and_stop_at_the_ends(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let rows = review.read_with(cx, |review, _| review.story_row_items().len());
+        let cursor =
+            |cx: &VisualTestContext| review.read_with(cx, |review, _| review.story_cursor());
+
+        let none = cursor(cx);
+        cx.simulate_keystrokes("down");
+        let first = cursor(cx);
+        cx.simulate_keystrokes("up");
+        let still_first = cursor(cx);
+        for _ in 0..rows + 3 {
+            cx.simulate_keystrokes("down");
+        }
+        let last = cursor(cx);
+        cx.simulate_keystrokes("up");
+        let above = cursor(cx);
+
+        assert_eq!(none, None);
+        assert_eq!(first, Some((1, 0, 0, 0)));
+        assert_eq!(still_first, first);
+        assert!(rows > 3);
+        assert_eq!(last, Some((1, 0, 0, rows - 1)));
+        assert_eq!(above, Some((1, 0, 0, rows - 2)));
+    }
+
+    #[gpui::test]
+    fn the_number_cell_selects_a_story_row_and_the_plus_opens_the_box(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let rows = review.read_with(cx, |review, _| review.story_row_items());
+        let second = rows[1];
+
+        click(row_pick(second), cx);
+        let cursor = review.read_with(cx, |review, _| review.story_cursor());
+        click(row_add(second), cx);
+        let anchor = review.read_with(cx, |review, _| review.composer_anchor());
+
+        assert_eq!(cursor, Some((1, 0, 0, 1)));
+        assert!(
+            matches!(&anchor, Some(CommentAnchor::Line(line)) if line.line == 41),
+            "{anchor:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_comment_button_and_shift_c_open_the_step_box_and_it_waits_as_pending(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        let pending = count_comments(&comments_of(&workspace, cx)).pending;
+
+        cx.simulate_keystrokes("shift-c");
+        redraw(cx);
+        let opened = story_at(&review, cx).and_then(|at| at.3);
+        let anchor = review.read_with(cx, |review, _| review.composer_anchor());
+        type_and_add("Say more", cx);
+        let made = newest_comment(&workspace, cx);
+
+        cx.simulate_keystrokes("j");
+        redraw(cx);
+        cx.simulate_keystrokes("o");
+        redraw(cx);
+        click("story-comment-1", cx);
+        let by_button = review.read_with(cx, |review, _| review.composer_anchor());
+        let shown = review.read_with(cx, |review, _| review.story_thread_items().1);
+
+        assert_eq!(opened, Some(0));
+        assert!(
+            matches!(
+                &anchor,
+                Some(CommentAnchor::Step(step))
+                    if step.step.as_deref() == Some("paint-element")
+                        && step.title == "Paint the grid element"
+                        && !step.code.is_empty()
+                        && step.finding.is_none()
+            ),
+            "{anchor:?}"
+        );
+        assert_eq!(
+            count_comments(&comments_of(&workspace, cx)).pending,
+            pending + 1
+        );
+        assert_eq!(
+            (made.state, made.source),
+            (swarm_protocol::CommentState::Pending, ReviewSource::Merged)
+        );
+        assert!(matches!(made.anchor, CommentAnchor::Step(_)));
+        assert!(
+            matches!(&by_button, Some(CommentAnchor::Step(step)) if step.step.as_deref() == Some("lookup-cell")),
+            "{by_button:?}"
+        );
+        assert_eq!(shown, 1, "the step comment of the sample shows in its step");
+    }
+
+    #[gpui::test]
+    fn request_changes_sends_step_and_story_comments_with_the_line_comments(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        cx.simulate_keystrokes("shift-c");
+        redraw(cx);
+        type_and_add("Say more", cx);
+
+        click("review-request-changes", cx);
+        let counts = count_comments(&comments_of(&workspace, cx));
+        let steps_sent = comments_of(&workspace, cx)
+            .iter()
+            .filter(|comment| matches!(comment.anchor, CommentAnchor::Step(_)))
+            .all(|comment| comment.state != swarm_protocol::CommentState::Pending);
+
+        assert_eq!(counts.pending, 0);
+        assert!(steps_sent);
+    }
+
+    #[gpui::test]
+    fn the_overview_comment_button_adds_a_story_comment_shown_on_overview(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        let sample = thread_of(CommentId(9));
+
+        click("story-comment-story", cx);
+        let anchor = review.read_with(cx, |review, _| review.composer_anchor());
+        type_and_add("A second note", cx);
+        let made = newest_comment(&workspace, cx);
+
+        assert!(
+            cx.debug_bounds(sample).is_some(),
+            "the sample story comment"
+        );
+        assert!(
+            cx.debug_bounds(thread_of(made.id)).is_some(),
+            "the new comment"
+        );
+        assert!(
+            matches!(&anchor, Some(CommentAnchor::Step(step)) if step.step.is_none() && step.code.is_empty()),
+            "{anchor:?}"
+        );
+        assert_eq!(made.state, swarm_protocol::CommentState::Pending);
+    }
+
+    #[gpui::test]
+    fn an_outdated_step_comment_shows_under_outdated_with_its_row_and_count(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        let row = cx.debug_bounds("story-outdated-row").is_some();
+
+        click("story-outdated-row", cx);
+        let page = story_at(&review, cx).map(|at| at.1);
+        let listed = cx.debug_bounds(thread_of(CommentId(10))).is_some();
+        let title = cx.debug_bounds("story-outdated-title").is_some();
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.comment_event(
+                &CommentEvent::Deleted {
+                    task: swarm_protocol::TaskId(0),
+                    id: CommentId(10),
+                },
+                cx,
+            );
+        });
+        redraw(cx);
+        let gone = cx.debug_bounds("story-outdated-row").is_none();
+        let back = story_at(&review, cx).map(|at| at.1);
+
+        assert!(row);
+        assert_eq!(page, Some(Page::Outdated));
+        assert!(listed && title);
+        assert!(gone, "no outdated comments, no row");
+        assert_eq!(back, Some(Page::Overview));
+    }
+
+    #[gpui::test]
+    fn a_draft_survives_moving_the_box_between_a_line_and_a_step(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+
+        cx.simulate_keystrokes("c");
+        redraw(cx);
+        cx.simulate_input("line draft");
+        click("story-comment-1", cx);
+        let on_step = review.read_with(cx, ReviewView::composer_text);
+        cx.simulate_input("step draft");
+        review.update(cx, ReviewView::comment_on_line);
+        redraw(cx);
+        let on_line = review.read_with(cx, ReviewView::composer_text);
+        click("story-comment-1", cx);
+        let back = review.read_with(cx, ReviewView::composer_text);
+
+        assert_eq!(on_step, "");
+        assert_eq!(on_line, "line draft");
+        assert_eq!(back, "step draft");
+    }
+
+    #[gpui::test]
+    fn the_step_box_takes_text_for_a_finding(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let anchor = swarm_protocol::StepAnchor {
+            step: Some("lookup-cell".to_owned()),
+            title: "Look up the cell".to_owned(),
+            code: Vec::new(),
+            finding: Some("edge".to_owned()),
+        };
+
+        review.update(cx, |review, cx| {
+            review.open_step_composer(anchor, Some("From a finding".to_owned()), cx);
+        });
+        redraw(cx);
+
+        assert_eq!(
+            review.read_with(cx, ReviewView::composer_text),
+            "From a finding"
+        );
+        assert!(review.read_with(cx, |review, _| review.story_has_box_row()));
+    }
+
+    #[gpui::test]
+    fn a_second_raise_keeps_the_text_the_user_edited(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let anchor = swarm_protocol::StepAnchor {
+            step: Some("lookup-cell".to_owned()),
+            title: "Look up the cell".to_owned(),
+            code: Vec::new(),
+            finding: Some("edge".to_owned()),
+        };
+        let raise = |review: &mut ReviewView, cx: &mut Context<ReviewView>| {
+            review.open_step_composer(anchor.clone(), Some("From a finding".to_owned()), cx);
+        };
+
+        review.update(cx, raise);
+        redraw(cx);
+        cx.simulate_input(" and my edit");
+        review.update(cx, raise);
+        redraw(cx);
+
+        assert_eq!(
+            review.read_with(cx, ReviewView::composer_text),
+            "From a finding and my edit"
+        );
+    }
+
+    #[gpui::test]
+    fn the_comment_controls_of_a_story_have_names_and_are_in_the_tab_order(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        click("story-comment-1", cx);
+        cx.simulate_input("A note");
+        let root = workspace.read_with(cx, Workspace::focus_handle);
+
+        let stops = swarm_ui::test_support::tab_walk(cx, &root, "tab");
+        let has = |name: &str| stops.iter().any(|stop| stop == name);
+
+        assert!(has("Button Comment"), "{stops:?}");
+        assert!(has("Button Add comment"), "{stops:?}");
+        assert!(has("Button Cancel"), "{stops:?}");
+        assert!(has("Button Mark as reviewed"), "{stops:?}");
+        assert_named(&stops);
+    }
+
+    fn finding_button(name: &str, finding: usize) -> &'static str {
+        Box::leak(format!("{name}-{finding}").into_boxed_str())
+    }
+
+    fn dismissed_of(workspace: &Entity<Workspace>, cx: &VisualTestContext) -> Vec<String> {
+        workspace.read_with(cx, |workspace, _| {
+            workspace.data.story_dismissed(TaskId(0)).to_vec()
+        })
+    }
+
+    fn to_decide(review: &Entity<ReviewView>, cx: &VisualTestContext) -> Vec<usize> {
+        review.read_with(cx, |review, _| review.story_to_decide())
+    }
+
+    /// Gives the sample story `count` more findings on the story itself.
+    fn add_story_findings(workspace: &Entity<Workspace>, count: usize, cx: &mut VisualTestContext) {
+        workspace.update(cx, |workspace, cx| {
+            let id = workspace
+                .data
+                .diff_id(TaskId(0))
+                .expect("the task has a diff");
+            let mut view = (*workspace.data.story(TaskId(0)).expect("the sample story")).clone();
+            let mut story: swarm_protocol::story::Story =
+                serde_json::from_str(&view.json).expect("the story parses");
+
+            for number in 0..count {
+                story.findings.push(swarm_protocol::story::Finding {
+                    id: format!("extra-{number}"),
+                    title: format!("Extra finding {number}"),
+                    body: "A body.".to_owned(),
+                    step: None,
+                    code: Vec::new(),
+                });
+            }
+            view.json = serde_json::to_string(&story).expect("the story serializes");
+            view.marks = workspace.data.story_marks(TaskId(0)).to_vec();
+            view.dismissed = workspace.data.story_dismissed(TaskId(0)).to_vec();
+
+            workspace.data.store_story(id, Some(view), &[]);
+            cx.notify();
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn a_step_with_findings_says_so_in_its_row_label(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+
+        let with = review.update(cx, |review, cx| review.story_step_node(1, cx).1);
+        let without = review.update(cx, |review, cx| review.story_step_node(0, cx).1);
+
+        assert!(with.is_some_and(|label| label.contains(", 1 finding")));
+        assert!(without.is_some_and(|label| !label.contains("finding")));
+    }
+
+    #[gpui::test]
+    fn the_open_step_shows_its_finding_with_both_buttons(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+
+        assert!(cx.debug_bounds("story-finding-0").is_some());
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-raise", 0))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-dismiss", 0))
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn a_raised_finding_shows_its_card_without_buttons(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        cx.simulate_keystrokes("j j j o");
+        redraw(cx);
+
+        assert!(cx.debug_bounds("story-finding-2").is_some());
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-raise", 2))
+                .is_none()
+        );
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-dismiss", 2))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn a_dismissed_finding_folds_to_one_row_with_raise_it_and_show(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        cx.simulate_keystrokes("j j o");
+        redraw(cx);
+
+        let row = cx
+            .debug_bounds("story-finding-1")
+            .map(|bounds| bounds.size.height);
+
+        assert_eq!(row, Some(px(36.)));
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-raise", 1))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-show", 1))
+                .is_some()
+        );
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-dismiss", 1))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn show_unfolds_a_dismissed_finding_and_undo_clears_the_dismissal(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_flow(&review, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+        cx.simulate_keystrokes("j j o");
+        redraw(cx);
+
+        click(finding_button("story-finding-show", 1), cx);
+        let undo = cx
+            .debug_bounds(finding_button("story-finding-undo", 1))
+            .is_some();
+        let raise = cx
+            .debug_bounds(finding_button("story-finding-raise", 1))
+            .is_some();
+        click(finding_button("story-finding-undo", 1), cx);
+
+        assert!(undo && raise);
+        assert!(!dismissed_of(&workspace, cx).contains(&"cache-grows".to_owned()));
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-dismiss", 1))
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn not_an_issue_folds_the_card_and_leaves_to_decide(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let before = to_decide(&review, cx);
+
+        click(finding_button("story-finding-dismiss", 0), cx);
+
+        assert_eq!(before, [0, 3]);
+        assert_eq!(to_decide(&review, cx), [3]);
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-show", 0))
+                .is_some()
+        );
+        assert!(dismissed_of(&workspace, cx).contains(&"edge-read".to_owned()));
+    }
+
+    #[gpui::test]
+    fn raise_it_opens_the_box_with_the_text_and_the_finding_and_adding_raises_it(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+
+        click(finding_button("story-finding-raise", 0), cx);
+        let anchor = review.read_with(cx, |review, _| review.composer_anchor());
+        let text = review.read_with(cx, ReviewView::composer_text);
+        click("comment-submit", cx);
+        cx.run_until_parked();
+        redraw(cx);
+        let made = newest_comment(&workspace, cx);
+
+        assert!(
+            matches!(
+                &anchor,
+                Some(CommentAnchor::Step(step))
+                    if step.step.as_deref() == Some("lookup-cell")
+                        && step.finding.as_deref() == Some("edge-read")
+                        && !step.code.is_empty()
+            ),
+            "{anchor:?}"
+        );
+        assert!(text.starts_with("A cell past the edge reads one column too far\n\n"));
+        assert_eq!(made.state, swarm_protocol::CommentState::Pending);
+        assert_eq!(to_decide(&review, cx), [3]);
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-raise", 0))
+                .is_none()
+        );
+    }
+
+    #[gpui::test]
+    fn deleting_the_raised_comment_returns_the_finding_to_decide(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        click(finding_button("story-finding-raise", 0), cx);
+        click("comment-submit", cx);
+        cx.run_until_parked();
+        redraw(cx);
+        let made = newest_comment(&workspace, cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.comment_event(
+                &CommentEvent::Deleted {
+                    task: swarm_protocol::TaskId(0),
+                    id: made.id,
+                },
+                cx,
+            );
+        });
+        redraw(cx);
+
+        assert_eq!(to_decide(&review, cx), [0, 3]);
+        assert!(
+            cx.debug_bounds(finding_button("story-finding-raise", 0))
+                .is_some()
+        );
+    }
+
+    #[gpui::test]
+    fn to_decide_lists_the_findings_and_a_step_row_opens_its_step(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+
+        let rows = (cx.debug_bounds("story-decide-0").is_some())
+            && cx.debug_bounds("story-decide-1").is_some()
+            && cx.debug_bounds("story-decide-more").is_none();
+        click("story-decide-0", cx);
+
+        assert!(rows);
+        assert_eq!(
+            story_at(&review, cx),
+            Some((Mode::Story, Page::Flow(0), 1, Some(1)))
+        );
+        assert!(cx.debug_bounds("story-finding-0").is_some());
+    }
+
+    #[gpui::test]
+    fn a_story_row_opens_in_place_and_raise_it_opens_the_story_box(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+
+        click("story-decide-1", cx);
+        let open = review.read_with(cx, |review, _| review.story_open_finding());
+        let buttons = cx.debug_bounds("story-decide-raise").is_some()
+            && cx.debug_bounds("story-decide-dismiss").is_some();
+        click("story-decide-raise", cx);
+        let anchor = review.read_with(cx, |review, _| review.composer_anchor());
+        let text = review.read_with(cx, ReviewView::composer_text);
+
+        assert_eq!(open, Some(3));
+        assert!(buttons);
+        assert!(
+            matches!(
+                &anchor,
+                Some(CommentAnchor::Step(step))
+                    if step.step.is_none() && step.finding.as_deref() == Some("resize-test")
+            ),
+            "{anchor:?}"
+        );
+        assert!(text.starts_with("No test resizes the grid to a smaller size"));
+    }
+
+    #[gpui::test]
+    fn only_one_story_row_is_open_at_a_time(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        add_story_findings(&workspace, 2, cx);
+        cx.simulate_resize(gpui::size(px(1400.), px(3000.)));
+
+        click("story-decide-1", cx);
+        click("story-decide-2", cx);
+
+        assert_eq!(
+            review.read_with(cx, |review, _| review.story_open_finding()),
+            Some(4)
+        );
+    }
+
+    #[gpui::test]
+    fn to_decide_shows_five_rows_then_show_more_shows_all(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        add_story_findings(&workspace, 6, cx);
+
+        let fifth = cx.debug_bounds("story-decide-4").is_some();
+        let sixth = cx.debug_bounds("story-decide-5").is_some();
+        let more = cx
+            .debug_bounds("story-decide-more")
+            .map(|bounds| bounds.size.height);
+        click("story-decide-more", cx);
+
+        assert!(fifth && !sixth);
+        assert_eq!(more, Some(px(36.)));
+        assert!(cx.debug_bounds("story-decide-7").is_some());
+        assert!(cx.debug_bounds("story-decide-more").is_none());
+        assert_eq!(to_decide(&review, cx).len(), 8);
+    }
+
+    #[gpui::test]
+    fn the_findings_row_cycles_through_the_findings_to_decide(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+
+        click("story-findings-row", cx);
+        let first = story_at(&review, cx);
+        click("story-findings-row", cx);
+        let second = story_at(&review, cx);
+        let story_row = review.read_with(cx, |review, _| review.story_open_finding());
+        click("story-findings-row", cx);
+        let third = story_at(&review, cx);
+
+        assert_eq!(first, Some((Mode::Story, Page::Flow(0), 1, Some(1))));
+        assert_eq!(second.map(|at| at.1), Some(Page::Overview));
+        assert_eq!(story_row, Some(3));
+        assert_eq!(third, Some((Mode::Story, Page::Flow(0), 1, Some(1))));
+    }
+
+    #[gpui::test]
+    fn the_findings_row_is_labelled_with_the_count_and_the_finding_cards_are_groups(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        story_step_open(&review, cx);
+        let root = workspace.read_with(cx, Workspace::focus_handle);
+
+        let stops = swarm_ui::test_support::tab_walk(cx, &root, "tab");
+        let has = |name: &str| stops.iter().any(|stop| stop == name);
+
+        assert!(has("Button Findings, 2 to decide"), "{stops:?}");
+        assert!(
+            has("Button Raise it, A cell past the edge reads one column too far"),
+            "{stops:?}"
+        );
+        assert!(
+            has("Button Not an issue, A cell past the edge reads one column too far"),
+            "{stops:?}"
+        );
+        assert_named(&stops);
+    }
+
+    #[gpui::test]
+    fn a_dismissal_goes_to_the_daemon_and_the_last_toggle_wins(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, sent) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        wait_for_story(&workspace, cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_finding_dismissed(TaskId(0), "edge-read".to_owned(), true, cx);
+            workspace.set_finding_dismissed(TaskId(0), "edge-read".to_owned(), false, cx);
+        });
+        let on_screen = dismissed_of(&workspace, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            sent.len() >= 2
+        });
+        let seen: Vec<_> = sent.try_iter().collect();
+
+        assert_eq!(on_screen, ["cache-grows"]);
+        assert_eq!(seen.first(), Some(&("edge-read".to_owned(), true)));
+        assert_eq!(seen.last(), Some(&("edge-read".to_owned(), false)));
+    }
+
+    #[gpui::test]
+    fn a_dismissal_without_a_connected_daemon_changes_nothing(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, sent) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        wait_for_story(&workspace, cx);
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.daemon = None;
+            workspace.set_finding_dismissed(TaskId(0), "edge-read".to_owned(), true, cx);
+        });
+
+        assert_eq!(dismissed_of(&workspace, cx), ["cache-grows"]);
+        assert!(sent.is_empty());
     }
 }

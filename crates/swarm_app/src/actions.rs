@@ -67,6 +67,8 @@ actions!(
         NextFlow,
         /// Opens the comment box on the line cursor.
         CommentOnLine,
+        /// Opens the comment box on the selected step of a story.
+        CommentOnStep,
         /// Moves the line cursor up one commentable line.
         PreviousLine,
         /// Moves the line cursor down one commentable line.
@@ -118,7 +120,8 @@ pub(crate) const REPLY_CONTEXT: &str = "CommentReply";
 
 /// Plain keys of Review never fire while a text field has focus.
 const REVIEW_KEYS: &str = "Review && !TextInput && !TextArea";
-const BODY_KEYS: &str = "ReviewBody && !TextInput && !TextArea";
+/// The line cursor moves in the diff and in the code of an open step.
+const LINE_KEYS: &str = "(ReviewBody || ReviewStory) && !TextInput && !TextArea";
 const STORY_KEYS: &str = "ReviewStory && !TextInput && !TextArea";
 
 /// Focuses the agent at `index` in the open task (the orchestrator is 0).
@@ -330,7 +333,7 @@ fn review_shortcuts() -> Vec<Shortcut> {
     use ShortcutGroup::{FileTree, Review};
 
     let review = Some(REVIEW_KEYS);
-    let body = Some(BODY_KEYS);
+    let lines = Some(LINE_KEYS);
     let story = Some(STORY_KEYS);
     let tree = Some(FILE_TREE_CONTEXT);
 
@@ -364,13 +367,18 @@ fn review_shortcuts() -> Vec<Shortcut> {
         ),
         shortcut(
             Review,
+            "Comment on step",
+            KeyBinding::new("shift-c", CommentOnStep, story),
+        ),
+        shortcut(
+            Review,
             "Previous line in diff",
-            KeyBinding::new("up", PreviousLine, body),
+            KeyBinding::new("up", PreviousLine, lines),
         ),
         shortcut(
             Review,
             "Next line in diff",
-            KeyBinding::new("down", NextLine, body),
+            KeyBinding::new("down", NextLine, lines),
         ),
         shortcut(
             FileTree,

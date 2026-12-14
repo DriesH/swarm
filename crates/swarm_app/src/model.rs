@@ -776,6 +776,8 @@ pub(crate) struct FakeData {
     pub stories: HashMap<swarm_protocol::TaskId, Rc<StoryView>>,
     /// The checks of each story, apart from the view so a check does not copy the code.
     pub story_marks: HashMap<swarm_protocol::TaskId, Rc<[swarm_protocol::StoryMark]>>,
+    /// The findings of each story that the user marked as not an issue, apart from the view.
+    pub story_dismissed: HashMap<swarm_protocol::TaskId, Rc<[String]>>,
     /// The slugs of the Field guide creatures the user has caught.
     pub caught_creatures: Vec<String>,
 }
@@ -1748,26 +1750,37 @@ impl FakeData {
             .unwrap_or_default()
     }
 
-    /// Keeps the story the daemon sent; `None` removes it. The checks `pending` that the
-    /// daemon may not hold yet go on top of its checks. Returns false when nothing
-    /// changed.
+    /// The findings of the story of a tab that the user marked as not an issue.
+    pub(crate) fn story_dismissed(&self, task: TaskId) -> Rc<[String]> {
+        self.diff_id(task)
+            .and_then(|id| self.story_dismissed.get(&id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keeps the story the daemon sent; `None` removes it. The changes `pending` that the
+    /// daemon may not hold yet go on top of its checks and marks. Returns false when
+    /// nothing changed.
     pub(crate) fn store_story(
         &mut self,
         task: swarm_protocol::TaskId,
         story: Option<StoryView>,
-        pending: &[crate::story_model::PendingMark],
+        pending: &[crate::story_model::PendingSave],
     ) -> bool {
         let Some(mut story) = story else {
             let marks = self.story_marks.remove(&task).is_some();
+            let dismissed = self.story_dismissed.remove(&task).is_some();
 
-            return self.stories.remove(&task).is_some() || marks;
+            return self.stories.remove(&task).is_some() || marks || dismissed;
         };
 
         let mut marks = std::mem::take(&mut story.marks);
-        for mark in pending {
-            mark.apply(&mut marks);
+        let mut dismissed = std::mem::take(&mut story.dismissed);
+        for save in pending {
+            save.apply(&mut marks, &mut dismissed);
         }
         let marks: Rc<[swarm_protocol::StoryMark]> = marks.into();
+        let dismissed: Rc<[String]> = dismissed.into();
 
         let same_story = self
             .stories
@@ -1778,21 +1791,29 @@ impl FakeData {
             .get(&task)
             .is_some_and(|known| **known == *marks);
 
+        let same_dismissed = self
+            .story_dismissed
+            .get(&task)
+            .is_some_and(|known| **known == *dismissed);
+
         if !same_story {
             self.stories.insert(task, Rc::new(story));
         }
         if !same_marks {
             self.story_marks.insert(task, marks);
         }
+        if !same_dismissed {
+            self.story_dismissed.insert(task, dismissed);
+        }
 
-        !same_story || !same_marks
+        !same_story || !same_marks || !same_dismissed
     }
 
-    /// Sets or clears the check of a story step. Returns false when the task has no story.
-    pub(crate) fn mark_story(
+    /// Puts a change on the shown story. Returns false when the task has no story.
+    pub(crate) fn change_story(
         &mut self,
         task: swarm_protocol::TaskId,
-        mark: &crate::story_model::PendingMark,
+        save: &crate::story_model::PendingSave,
     ) -> bool {
         if !self.stories.contains_key(&task) {
             return false;
@@ -1803,8 +1824,15 @@ impl FakeData {
             .get(&task)
             .map(|marks| marks.to_vec())
             .unwrap_or_default();
-        mark.apply(&mut marks);
+        let mut dismissed = self
+            .story_dismissed
+            .get(&task)
+            .map(|dismissed| dismissed.to_vec())
+            .unwrap_or_default();
+        save.apply(&mut marks, &mut dismissed);
+
         self.story_marks.insert(task, marks.into());
+        self.story_dismissed.insert(task, dismissed.into());
 
         true
     }
@@ -2210,6 +2238,7 @@ impl FakeData {
             self.comments.remove(&id);
             self.stories.remove(&id);
             self.story_marks.remove(&id);
+            self.story_dismissed.remove(&id);
             self.drafts.remove(&id);
             self.checks.remove(&id);
             self.pull_requests.remove(&id);

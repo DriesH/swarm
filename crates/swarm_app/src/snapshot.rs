@@ -458,6 +458,14 @@ fn open_review_story(workspace: &mut Workspace, _: &mut Window, cx: &mut Context
     open_story(workspace, Page::Flow(0), cx);
 }
 
+fn open_review_story_outdated(
+    workspace: &mut Workspace,
+    _: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    open_story(workspace, Page::Outdated, cx);
+}
+
 fn open_review_story_overview(
     workspace: &mut Workspace,
     _: &mut Window,
@@ -1382,6 +1390,11 @@ pub(crate) fn run(directory: PathBuf, cx: &mut App) {
                 Appearance::Light,
                 "review-story-light.png",
                 Some(open_review_story),
+            ),
+            (
+                Appearance::Dark,
+                "review-story-outdated.png",
+                Some(open_review_story_outdated),
             ),
             (
                 Appearance::Dark,

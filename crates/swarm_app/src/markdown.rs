@@ -369,6 +369,16 @@ pub(crate) fn parse(text: &str) -> Markdown {
 /// Draws the blocks one under the other. A folded message draws only the first
 /// [`FOLD_BLOCKS`]. The caller's element id scopes the block ids.
 pub(crate) fn render(markdown: &Markdown, folded: bool, colors: &ThemeColors) -> AnyElement {
+    render_in(markdown, folded, colors, (13., colors.fg))
+}
+
+/// Like [`render`], with another text size and color for the blocks.
+pub(crate) fn render_in(
+    markdown: &Markdown,
+    folded: bool,
+    colors: &ThemeColors,
+    (size, color): (f32, Hsla),
+) -> AnyElement {
     let shown = if folded { FOLD_BLOCKS } else { usize::MAX };
     let blocks: Vec<AnyElement> = markdown
         .blocks
@@ -382,9 +392,9 @@ pub(crate) fn render(markdown: &Markdown, folded: bool, colors: &ThemeColors) ->
         .flex()
         .flex_col()
         .gap(px(BLOCK_GAP))
-        .text_size(px(13.))
+        .text_size(px(size))
         .line_height(relative(1.55))
-        .text_color(colors.fg)
+        .text_color(color)
         .children(blocks)
         .into_any_element()
 }

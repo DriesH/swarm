@@ -1075,6 +1075,25 @@ impl Client {
         )
     }
 
+    /// Marks a story finding as not an issue, or clears the mark.
+    pub fn set_finding_dismissed(
+        &self,
+        task: TaskId,
+        finding: &str,
+        dismissed: bool,
+    ) -> Result<(), ClientError> {
+        self.done(
+            |call| Request::SetFindingDismissed {
+                call,
+                task,
+                finding: finding.to_owned(),
+                dismissed,
+            },
+            "SetFindingDismissed",
+            self.reply_timeout,
+        )
+    }
+
     /// Asks the orchestrator for a draft; it arrives through [`Client::pr_events`].
     pub fn draft_pr(&self, task: TaskId) -> Result<(), ClientError> {
         self.done(

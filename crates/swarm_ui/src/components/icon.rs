@@ -29,6 +29,7 @@ pub enum IconName {
     ExternalLink,
     Feedback,
     File,
+    Flag,
     Folder,
     Lock,
     Minimize,
@@ -69,7 +70,7 @@ macro_rules! fill_icon {
 }
 
 impl IconName {
-    pub const ALL: [Self; 33] = [
+    pub const ALL: [Self; 34] = [
         Self::Agent,
         Self::Alert,
         Self::Bee,
@@ -88,6 +89,7 @@ impl IconName {
         Self::ExternalLink,
         Self::Feedback,
         Self::File,
+        Self::Flag,
         Self::Folder,
         Self::Lock,
         Self::Minimize,
@@ -125,6 +127,7 @@ impl IconName {
             Self::ExternalLink => "external_link",
             Self::Feedback => "feedback",
             Self::File => "file",
+            Self::Flag => "flag",
             Self::Folder => "folder",
             Self::Lock => "lock",
             Self::Minimize => "minimize",
@@ -199,6 +202,7 @@ impl IconName {
                 "1.8",
                 r#"<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5"/>"#
             ),
+            Self::Flag => stroke_icon!("1.8", r#"<path d="M5 21V4h11l-1.5 4L16 12H5"/>"#),
             Self::Folder => stroke_icon!(
                 "1.8",
                 r#"<path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.5.7L12 7h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>"#

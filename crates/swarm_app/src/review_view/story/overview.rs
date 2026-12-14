@@ -26,6 +26,8 @@ const TITLE_SHARE: f32 = 0.34;
 const REVIEWED_WIDTH: f32 = 96.;
 /// The side of a dot's target.
 const DOT_TARGET: f32 = 24.;
+/// The rows of the To decide list before Show more.
+const DECIDE_ROWS: usize = 5;
 
 fn count(number: usize, one: &str, many: &str) -> String {
     plural(u32::try_from(number).unwrap_or(u32::MAX), one, many)
@@ -89,6 +91,7 @@ impl ReviewView {
                     .max_w(px(TEXT_WIDTH))
                     .child(markdown::render(overview, false, colors))
             }))
+            .child(self.story_comments(colors, cx))
             .child(
                 caption(
                     ("story-caption", 0),
@@ -110,9 +113,147 @@ impl ReviewView {
                     .items_start()
                     .gap(px(COLUMN_GAP))
                     .child(main)
-                    .child(Self::story_aside(model, colors, cx)),
+                    .child(self.story_aside(model, colors, cx)),
             )
             .into_any_element()
+    }
+
+    /// The Comment button of the story, its comments and the comment box.
+    fn story_comments(&mut self, colors: &ThemeColors, cx: &mut Context<Self>) -> AnyElement {
+        let notes = self.story_notes();
+        let threads = notes.on_step(None);
+        let boxed = notes.box_on_step(None);
+        let view = cx.entity();
+
+        let button = h_flex().child(
+            Button::new("story-comment-story", "Comment")
+                .variant(ButtonVariant::Secondary)
+                .debug_selector(|| "story-comment-story".to_owned())
+                .on_click(move |_, _, cx| {
+                    view.update(cx, ReviewView::story_comment_on_story);
+                }),
+        );
+
+        let name = SharedString::default();
+        let cards: Vec<AnyElement> = threads
+            .into_iter()
+            .enumerate()
+            .map(|(index, comment)| self.thread_card(comment, (&name, false), index, colors, cx))
+            .collect();
+        let composer = boxed.then(|| self.composer_card(false, colors, cx));
+        let any = !cards.is_empty() || composer.is_some();
+
+        v_flex()
+            .gap(px(10.))
+            .child(button)
+            .when(any, |column| {
+                column.child(caption(("story-caption", 3), "Comments", colors))
+            })
+            .children(
+                cards
+                    .into_iter()
+                    .chain(composer)
+                    .map(|card| div().max_w(px(TEXT_WIDTH)).child(card)),
+            )
+            .into_any_element()
+    }
+
+    /// The Outdated page: the comments on steps that left the story.
+    pub(super) fn story_outdated(
+        &mut self,
+        _model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let name = SharedString::default();
+        let notes = self.story_notes();
+        let rows: Vec<AnyElement> = notes
+            .outdated()
+            .into_iter()
+            .enumerate()
+            .map(|(index, comment)| {
+                let title = self
+                    .input
+                    .as_ref()
+                    .and_then(|input| input.comments.get(comment))
+                    .and_then(|comment| comment.anchor.step())
+                    .map(|anchor| anchor.title.clone())
+                    .unwrap_or_default();
+                let card = self.thread_card(comment, (&name, false), index, colors, cx);
+
+                v_flex()
+                    .gap(px(6.))
+                    .max_w(px(TEXT_WIDTH))
+                    .child(
+                        text(12.)
+                            .id(("story-outdated-step", index))
+                            .role(Role::Label)
+                            .aria_label(format!("Step {title}"))
+                            .text_color(colors.muted)
+                            .child(title),
+                    )
+                    .child(card)
+                    .into_any_element()
+            })
+            .collect();
+
+        div()
+            .id("story-outdated")
+            .size_full()
+            .overflow_y_scroll()
+            .px(px(PAGE_PADDING))
+            .py(px(24.))
+            .child(
+                v_flex()
+                    .gap(px(20.))
+                    .child(
+                        text(24.)
+                            .id("story-outdated-title")
+                            .debug_selector(|| "story-outdated-title".to_owned())
+                            .role(Role::Heading)
+                            .aria_level(1)
+                            .aria_label("Outdated")
+                            .line_height(relative(1.25))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Outdated"),
+                    )
+                    .children(rows),
+            )
+            .into_any_element()
+    }
+
+    /// The Outdated row of the left column. `None` without outdated comments.
+    pub(super) fn outdated_nav_row(
+        &self,
+        current: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let total = self.story_notes().outdated().len();
+        if total == 0 {
+            return None;
+        }
+
+        let label = format!("Outdated, {}", count(total, "comment", "comments"));
+        let row = Self::story_nav_row(
+            "story-outdated-row",
+            label,
+            current,
+            Page::Outdated,
+            colors,
+            cx,
+        )
+        .h(px(30.))
+        .items_center()
+        .child(
+            text(13.)
+                .flex_1()
+                .text_color(colors.muted)
+                .child("Outdated"),
+        )
+        .child(mono(11.).text_color(colors.faint).child(total.to_string()));
+
+        Some(div().px(px(8.)).child(row).into_any_element())
     }
 
     /// The flows by lane: one row per flow, one column per lane, a dot per step.
@@ -341,12 +482,14 @@ impl ReviewView {
         exists && self.story.grid.handle(row, col).is_focused(window)
     }
 
-    /// The side panel: the other changes and the facts of the story.
+    /// The side panel: the findings to decide, the other changes and the facts of the story.
     fn story_aside(
+        &self,
         model: &StoryModel,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let decide = self.to_decide_section(model, colors, cx);
         let others = &model.story.other;
 
         let other = (!others.is_empty()).then(|| {
@@ -397,6 +540,7 @@ impl ReviewView {
             .flex_none()
             .gap(px(22.))
             .pt(px(4.))
+            .children(decide)
             .children(other)
             .child(
                 v_flex()
@@ -404,6 +548,234 @@ impl ReviewView {
                     .child(caption(("story-caption", 2), "Story", colors))
                     .child(card("story-facts", colors).children(fact_rows)),
             )
+    }
+
+    /// The To decide list: a caption and a card with a row per finding that is not raised
+    /// or dismissed. `None` when nothing is left to decide.
+    fn to_decide_section(
+        &self,
+        model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let pending = model.to_decide();
+        let total = pending.len();
+        if total == 0 {
+            return None;
+        }
+
+        let state = self.story_state()?;
+        let open_at = pending
+            .iter()
+            .position(|finding| state.open_finding == Some(*finding));
+        let all = state.all_decide || open_at.is_some_and(|at| at >= DECIDE_ROWS);
+        let shown = if all { total } else { total.min(DECIDE_ROWS) };
+
+        let rows: Vec<AnyElement> = pending
+            .iter()
+            .take(shown)
+            .enumerate()
+            .map(|(place, finding)| {
+                let open = state.open_finding == Some(*finding);
+
+                self.decide_row((place, total), *finding, open, model, colors, cx)
+            })
+            .collect();
+
+        let more = (shown < total).then(|| {
+            let left = total - shown;
+            let label = format!("Show {left} more");
+            let (soft, accent, line) = (colors.soft, colors.accent, colors.line);
+
+            accessible(div().id("story-decide-more"), Role::Button, label.clone())
+                .debug_selector(|| "story-decide-more".to_owned())
+                .focusable()
+                .tab_stop(true)
+                .cursor_pointer()
+                .h(px(36.))
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_t_1()
+                .border_color(line)
+                .hover(move |style| style.bg(soft))
+                .focus_visible(move |style| focus_ring(style, accent))
+                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.story_show_all_decide(cx);
+                }))
+                .child(
+                    text(12.)
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.muted)
+                        .child(label),
+                )
+        });
+
+        Some(
+            v_flex()
+                .gap(px(12.))
+                .child(caption(
+                    ("story-caption", 4),
+                    format!("To decide \u{b7} {total}"),
+                    colors,
+                ))
+                .child(
+                    card("story-decide", colors)
+                        .child(
+                            v_flex()
+                                .id("story-decide-list")
+                                .role(Role::List)
+                                .aria_label("Findings to decide")
+                                .children(rows),
+                        )
+                        .children(more),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// A row of the To decide list. A finding of a step opens its step; a finding of the
+    /// story opens in place with Raise it and Not an issue.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat element tree reads best in one place"
+    )]
+    fn decide_row(
+        &self,
+        (place, total): (usize, usize),
+        finding: usize,
+        open: bool,
+        model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(data) = model.finding(finding) else {
+            return div().into_any_element();
+        };
+        let on_story = model.finding_step(finding).is_none();
+        let (soft, accent, line) = (colors.soft, colors.accent, colors.line);
+        let mut label = model.decide_label(place, total, finding);
+        if on_story && open {
+            label.push_str(", open");
+        }
+
+        let button = accessible(div().id(("story-decide-row", place)), Role::Button, label)
+            .debug_selector(move || format!("story-decide-{place}"))
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(10.))
+            .when(!open, |row| row.hover(move |style| style.bg(soft)))
+            .focus_visible(move |style| focus_ring(style, accent))
+            .when(on_story, |row| row.aria_expanded(open))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                if on_story {
+                    this.story_toggle_finding_row(finding, cx);
+                } else {
+                    this.story_show_finding(finding, window, cx);
+                }
+            }))
+            .child(
+                div().mt(px(3.)).child(
+                    Icon::new(IconName::Flag)
+                        .size(IconSize::XSmall)
+                        .color(Color::Warn),
+                ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(2.))
+                    .child(if open {
+                        text(13.5)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(data.title.clone())
+                    } else {
+                        text(13.5).truncate().child(data.title.clone())
+                    })
+                    .child(
+                        text(12.)
+                            .truncate()
+                            .text_color(colors.muted)
+                            .child(model.finding_place(finding)),
+                    ),
+            )
+            .when(!open, |row| {
+                row.child(
+                    div().mt(px(3.)).child(
+                        Icon::new(IconName::ChevronRight)
+                            .size(IconSize::Small)
+                            .color(Color::Faint),
+                    ),
+                )
+            });
+
+        let body = self.story.parsed.findings.get(finding).cloned();
+        let view = cx.entity();
+        let dismiss_view = view.clone();
+        let title = data.title.clone();
+
+        let detail = (on_story && open).then(|| {
+            v_flex()
+                .gap(px(8.))
+                .px(px(12.))
+                .pb(px(10.))
+                .children(
+                    body.map(|body| markdown::render_in(&body, false, colors, (13., colors.muted))),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Button::new(("story-decide-raise", place), "Raise it")
+                                .variant(ButtonVariant::Primary)
+                                .accessible_label(format!("Raise it, {title}"))
+                                .debug_selector(|| "story-decide-raise".to_owned())
+                                .on_click(move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.story_raise_finding(finding, cx);
+                                    });
+                                }),
+                        )
+                        .child(
+                            Button::new(("story-decide-dismiss", place), "Not an issue")
+                                .variant(ButtonVariant::Secondary)
+                                .accessible_label(format!("Not an issue, {title}"))
+                                .debug_selector(|| "story-decide-dismiss".to_owned())
+                                .on_click(move |_, _, cx| {
+                                    dismiss_view.update(cx, |this, cx| {
+                                        this.story_set_dismissed(finding, true, cx);
+                                    });
+                                }),
+                        ),
+                )
+        });
+
+        div()
+            .id(("story-decide-item", place))
+            .role(Role::ListItem)
+            .relative()
+            .when(place > 0, |item| item.border_t_1().border_color(line))
+            .when(open, |item| {
+                item.bg(colors.raised).child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(3.))
+                        .bg(colors.warn),
+                )
+            })
+            .child(button)
+            .children(detail)
+            .into_any_element()
     }
 
     /// A row of the other changes: it shows the file in Files.

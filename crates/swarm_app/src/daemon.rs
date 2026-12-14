@@ -5808,8 +5808,10 @@ pub(crate) mod tests {
             requests.try_iter().any(|request| match request {
                 Request::AddComment { comment, .. } => {
                     comment.body == "Rename x"
-                        && comment.anchor.line == 1
-                        && comment.anchor.text == "let x = 1;"
+                        && comment
+                            .anchor
+                            .line()
+                            .is_some_and(|line| line.line == 1 && line.text == "let x = 1;")
                         && comment.source == ReviewSource::Live
                 }
                 _ => false,
@@ -5833,7 +5835,7 @@ pub(crate) mod tests {
             task: DaemonTaskId(7),
             parent: None,
             source: ReviewSource::Merged,
-            anchor: swarm_protocol::CommentAnchor {
+            anchor: swarm_protocol::CommentAnchor::Line(swarm_protocol::LineAnchor {
                 worktree: PathBuf::from("/wt"),
                 path: PathBuf::from("a.rs"),
                 side: swarm_protocol::DiffSide::New,
@@ -5841,7 +5843,7 @@ pub(crate) mod tests {
                 text: String::new(),
                 before: None,
                 after: None,
-            },
+            }),
             body: "x".into(),
             state: swarm_protocol::CommentState::Pending,
             to: None,
@@ -5995,7 +5997,7 @@ pub(crate) mod tests {
             task: DaemonTaskId(7),
             parent: None,
             source: ReviewSource::Merged,
-            anchor: swarm_protocol::CommentAnchor {
+            anchor: swarm_protocol::CommentAnchor::Line(swarm_protocol::LineAnchor {
                 worktree: PathBuf::from("/wt"),
                 path: PathBuf::from("a.rs"),
                 side: swarm_protocol::DiffSide::New,
@@ -6003,7 +6005,7 @@ pub(crate) mod tests {
                 text: String::new(),
                 before: None,
                 after: None,
-            },
+            }),
             body: body.into(),
             state: swarm_protocol::CommentState::Pending,
             to: None,

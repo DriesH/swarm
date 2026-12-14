@@ -3,20 +3,23 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use gpui::{AnyElement, Context, FontWeight, Role, div, px};
+use gpui::{AnyElement, Context, FontWeight, Role, SharedString, div, px};
 use swarm_protocol::{DiffHunk, DiffLineKind, DiffSide, STORY_BLOCK_ROWS};
 use swarm_ui::ThemeColors;
 use swarm_ui::prelude::*;
 
 use super::super::highlight::FileHighlights;
 use super::super::{
-    LINE_HEIGHT, ReviewView, SIGN_WIDTH, code_text, colored_text, hunk_text, line_label,
-    line_style, line_text,
+    LINE_HEIGHT, ReviewView, SIGN_WIDTH, add_button, code_text, colored_text, comment_label,
+    cursor_ring, hunk_text, line_label, line_style, line_text, number_cell, pick_cell,
+    select_label,
 };
-use super::{BlockNote, CHANGED_BAR, Item, NUMBER_COLUMN, TEXT_WIDTH, caption, mono, text};
+use super::{
+    BlockNote, CHANGED_BAR, Item, NUMBER_COLUMN, StoryLine, TEXT_WIDTH, caption, mono, text,
+};
 use crate::markdown;
 use crate::review_model::thousands;
-use crate::story_model::StoryModel;
+use crate::story_model::{FindingState, StoryModel};
 
 fn note_text(note: BlockNote) -> String {
     match note {
@@ -45,8 +48,9 @@ fn block_title(path: &str, lines: Option<(u32, u32)>) -> (String, String) {
 pub(super) fn item_top(item: Item) -> f32 {
     match item {
         Item::What(_) => 4.,
+        Item::Finding { .. } => 14.,
         Item::CodeCaption(_) => 18.,
-        Item::TestsCaption(_) | Item::Actions(_) => 10.,
+        Item::TestsCaption(_) | Item::CommentsCaption(_) | Item::Actions(_) => 10.,
         _ => 0.,
     }
 }
@@ -57,6 +61,9 @@ pub(super) fn item_bottom(item: Item) -> f32 {
         | Item::TestsCaption(_)
         | Item::BlockEnd(_)
         | Item::Folded { .. }
+        | Item::CommentsCaption(_)
+        | Item::StepThread { .. }
+        | Item::StepComposer(_)
         | Item::Test { .. } => 8.,
         Item::Actions(_) => 20.,
         _ => 0.,
@@ -64,11 +71,28 @@ pub(super) fn item_bottom(item: Item) -> f32 {
 }
 
 impl ReviewView {
+    /// The name of the file a line comment is on.
+    fn comment_file(&self, comment: usize) -> SharedString {
+        self.input
+            .as_ref()
+            .and_then(|input| input.comments.get(comment))
+            .and_then(|comment| comment.anchor.line())
+            .and_then(|anchor| anchor.path.file_name())
+            .map_or_else(SharedString::default, |name| {
+                name.to_string_lossy().into_owned().into()
+            })
+    }
+
     /// One item of an open step.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat match over the kinds of item reads best in one place"
+    )]
     pub(super) fn open_item(
         &mut self,
         item: Item,
         index: usize,
+        ring: bool,
         model: &StoryModel,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
@@ -88,6 +112,7 @@ impl ReviewView {
                     }))
                     .into_any_element()
             }
+            Item::Finding { finding, .. } => self.finding_item(finding, index, model, colors, cx),
             Item::CodeCaption(_) => {
                 caption(("story-caption", index), "Code", colors).into_any_element()
             }
@@ -104,12 +129,39 @@ impl ReviewView {
                 old,
                 new,
             } => self.code_line(
-                (step, block, hunk, line),
+                StoryLine {
+                    step,
+                    block,
+                    hunk,
+                    line,
+                },
                 (old, new),
-                index,
+                (index, ring),
                 (model, colors),
                 cx,
             ),
+            Item::Thread { comment, .. } => {
+                let name = self.comment_file(comment);
+                let card = self.thread_card(comment, (&name, false), index, colors, cx);
+
+                comment_frame(card, colors)
+            }
+            Item::Composer(_) => {
+                let card = self.composer_card(false, colors, cx);
+
+                comment_frame(card, colors)
+            }
+            Item::CommentsCaption(_) => {
+                caption(("story-caption", index), "Comments", colors).into_any_element()
+            }
+            Item::StepThread { comment, .. } => self.thread_card(
+                comment,
+                (&SharedString::default(), false),
+                index,
+                colors,
+                cx,
+            ),
+            Item::StepComposer(_) => self.composer_card(false, colors, cx),
             Item::Note { note, .. } => block_frame(
                 h_flex()
                     .id(("story-note", index))
@@ -146,39 +198,259 @@ impl ReviewView {
             }
             Item::Actions(step) => {
                 let reviewed = model.is_reviewed(step);
-                let view = cx.entity();
+                let (mark_view, comment_view) = (cx.entity(), cx.entity());
 
-                Button::new(
-                    ("story-mark", step),
-                    if reviewed {
-                        "Mark as not reviewed"
-                    } else {
-                        "Mark as reviewed"
-                    },
-                )
-                .variant(if reviewed {
-                    ButtonVariant::Secondary
-                } else {
-                    ButtonVariant::Primary
-                })
-                .debug_selector(move || format!("story-mark-{step}"))
-                .on_click(move |_, _, cx| {
-                    view.update(cx, |this, cx| this.story_set_reviewed(step, !reviewed, cx));
-                })
-                .into_any_element()
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new(("story-comment", step), "Comment")
+                            .variant(ButtonVariant::Secondary)
+                            .debug_selector(move || format!("story-comment-{step}"))
+                            .on_click(move |_, _, cx| {
+                                comment_view
+                                    .update(cx, |this, cx| this.story_comment_step(step, cx));
+                            }),
+                    )
+                    .child(
+                        Button::new(
+                            ("story-mark", step),
+                            if reviewed {
+                                "Mark as not reviewed"
+                            } else {
+                                "Mark as reviewed"
+                            },
+                        )
+                        .variant(if reviewed {
+                            ButtonVariant::Secondary
+                        } else {
+                            ButtonVariant::Primary
+                        })
+                        .debug_selector(move || format!("story-mark-{step}"))
+                        .on_click(move |_, _, cx| {
+                            mark_view.update(cx, |this, cx| {
+                                this.story_set_reviewed(step, !reviewed, cx);
+                            });
+                        }),
+                    )
+                    .into_any_element()
             }
         }
+    }
+
+    /// A finding of the open step: a card with the title, the body and what to do, or one
+    /// row once the user said it is not an issue.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one flat element tree reads best in one place"
+    )]
+    fn finding_item(
+        &mut self,
+        finding: usize,
+        index: usize,
+        model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(data) = model.finding(finding) else {
+            return div().into_any_element();
+        };
+        let state = model.finding_state(finding);
+        let shown = self
+            .story_state()
+            .is_some_and(|task| task.shown_findings.contains(&finding));
+        let title = data.title.clone();
+        let view = cx.entity();
+        let button = |name: &'static str, label: &'static str| {
+            Button::new((name, index), label)
+                .accessible_label(format!("{label}, {title}"))
+                .debug_selector(move || format!("{name}-{finding}"))
+        };
+
+        let raise = |variant: ButtonVariant| {
+            let view = view.clone();
+
+            button("story-finding-raise", "Raise it")
+                .variant(variant)
+                .on_click(move |_, _, cx| {
+                    view.update(cx, |this, cx| this.story_raise_finding(finding, cx));
+                })
+        };
+
+        if state == FindingState::Dismissed && !shown {
+            let show_view = view.clone();
+
+            return h_flex()
+                .id(("story-finding", index))
+                .role(Role::Group)
+                .aria_label(model.finding_label(finding))
+                .debug_selector(move || format!("story-finding-{finding}"))
+                .h(px(36.))
+                .gap(px(10.))
+                .px(px(12.))
+                .border_1()
+                .border_color(colors.line)
+                .rounded(px(8.))
+                .bg(colors.panel)
+                .child(
+                    Icon::new(IconName::Flag)
+                        .size(IconSize::XSmall)
+                        .color(Color::Faint),
+                )
+                .child(
+                    text(13.)
+                        .min_w_0()
+                        .truncate()
+                        .text_color(colors.muted)
+                        .child(data.title.clone()),
+                )
+                .child(
+                    text(12.)
+                        .flex_none()
+                        .text_color(colors.faint)
+                        .child("Not an issue"),
+                )
+                .child(div().flex_1())
+                .child(raise(ButtonVariant::Secondary))
+                .child(
+                    button("story-finding-show", "Show").on_click(move |_, _, cx| {
+                        show_view.update(cx, |this, cx| {
+                            this.story_show_finding_card(finding, true, cx);
+                        });
+                    }),
+                )
+                .into_any_element();
+        }
+
+        let status = match state {
+            FindingState::ToDecide => None,
+            FindingState::Raised => Some(Tag::new("Raised").tone(TagTone::Ok)),
+            FindingState::Dismissed => Some(Tag::new("Not an issue")),
+        };
+        let range = model.finding_range(finding);
+        let body = self.story.parsed.findings.get(finding).cloned();
+
+        let header = h_flex()
+            .gap(px(8.))
+            .child(
+                Icon::new(IconName::Flag)
+                    .size(IconSize::XSmall)
+                    .color(Color::Warn),
+            )
+            .child(
+                text(12.)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(colors.warn)
+                    .child("Finding"),
+            )
+            .children(status)
+            .child(div().flex_1())
+            .children(range.map(|range| {
+                mono(11.)
+                    .min_w_0()
+                    .truncate()
+                    .text_color(colors.faint)
+                    .child(range)
+            }));
+
+        let actions = match state {
+            FindingState::ToDecide => {
+                let dismiss_view = view.clone();
+
+                Some(
+                    h_flex()
+                        .gap(px(8.))
+                        .mt(px(2.))
+                        .child(raise(ButtonVariant::Primary))
+                        .child(
+                            button("story-finding-dismiss", "Not an issue")
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(move |_, _, cx| {
+                                    dismiss_view.update(cx, |this, cx| {
+                                        this.story_set_dismissed(finding, true, cx);
+                                    });
+                                }),
+                        ),
+                )
+            }
+            FindingState::Dismissed => {
+                let undo_view = view.clone();
+
+                Some(
+                    h_flex()
+                        .gap(px(8.))
+                        .mt(px(2.))
+                        .child(raise(ButtonVariant::Primary))
+                        .child(
+                            button("story-finding-undo", "Undo")
+                                .variant(ButtonVariant::Secondary)
+                                .on_click(move |_, _, cx| {
+                                    undo_view.update(cx, |this, cx| {
+                                        this.story_set_dismissed(finding, false, cx);
+                                    });
+                                }),
+                        ),
+                )
+            }
+            FindingState::Raised => None,
+        };
+
+        v_flex()
+            .id(("story-finding", index))
+            .role(Role::Group)
+            .aria_label(model.finding_label(finding))
+            .debug_selector(move || format!("story-finding-{finding}"))
+            .relative()
+            .overflow_hidden()
+            .gap(px(8.))
+            .py(px(12.))
+            .pl(px(17.))
+            .pr(px(14.))
+            .border_1()
+            .border_color(colors.line)
+            .rounded(px(8.))
+            .bg(colors.panel)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .w(px(3.))
+                    .bg(colors.warn),
+            )
+            .child(header)
+            .child(
+                text(14.)
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(data.title.clone()),
+            )
+            .children(body.map(|body| {
+                div().max_w(px(TEXT_WIDTH)).child(markdown::render_in(
+                    &body,
+                    false,
+                    colors,
+                    (13.5, colors.muted),
+                ))
+            }))
+            .children(actions)
+            .into_any_element()
     }
 
     /// A line of a block: its number, sign and text, and the bar and tint of a change.
     fn code_line(
         &mut self,
-        (step, block, hunk, line): (usize, usize, usize, usize),
+        at: StoryLine,
         (old, new): (u32, u32),
-        index: usize,
+        (index, ring): (usize, bool),
         (model, colors): (&StoryModel, &ThemeColors),
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let StoryLine {
+            step,
+            block,
+            hunk,
+            line,
+        } = at;
         let data = model.code(step).and_then(|code| code.blocks.get(block));
         let Some(row) = data
             .and_then(|data| data.hunks.get(hunk))
@@ -195,6 +467,12 @@ impl ReviewView {
         };
         let code = self.highlights_of(path, cx);
         let (text_color, tint, sign) = line_style(row.kind, colors);
+        let flagged = new > 0
+            && model
+                .finding_lines(step, block)
+                .iter()
+                .any(|(first, last)| (*first..=*last).contains(&new));
+        let tint = if flagged { Some(colors.warn_bg) } else { tint };
         let bar = match row.kind {
             DiffLineKind::Added => Some(colors.add),
             DiffLineKind::Deleted => Some(colors.del),
@@ -205,16 +483,46 @@ impl ReviewView {
             None => (text_color, line_text(row).into_any_element()),
         };
 
-        let shown = if number == 0 {
-            String::new()
+        let commentable = row.kind != DiffLineKind::NoNewline && number > 0;
+        let cursor = ring
+            && self
+                .story_state()
+                .is_some_and(|state| state.cursor == Some(at));
+        let group: SharedString = format!("story-line-{index}").into();
+        let view = cx.entity();
+        let (pick_view, add_view) = (view.clone(), view);
+        let number_cell = number_cell(number, 6., colors).w(px(NUMBER_COLUMN));
+        let pick_cell = if commentable {
+            pick_cell(
+                ("story-pick", index),
+                number_cell,
+                select_label(side, number),
+                move |window, cx| {
+                    let focus = pick_view.read(cx).story.focus.clone();
+
+                    window.focus(&focus, cx);
+                    pick_view.update(cx, |this, cx| this.story_set_cursor(at, cx));
+                },
+            )
+            .into_any_element()
         } else {
-            number.to_string()
+            number_cell.into_any_element()
         };
+        let add = add_button(
+            ("story-add", index),
+            comment_label(side, number),
+            &group,
+            NUMBER_COLUMN,
+            move |_, cx| add_view.update(cx, |this, cx| this.story_comment_row(at, cx)),
+        );
 
         let element = code_text()
             .id(("story-line", index))
             .role(Role::Label)
             .aria_label(line_label(row.kind, number, &row.text))
+            .aria_selected(cursor)
+            .when(cursor, StatefulInteractiveElement::aria_active_descendant)
+            .group(group.clone())
             .relative()
             .flex()
             .items_start()
@@ -232,15 +540,7 @@ impl ReviewView {
                         .bg(color),
                 )
             })
-            .child(
-                div()
-                    .w(px(NUMBER_COLUMN))
-                    .flex_none()
-                    .text_right()
-                    .pr(px(6.))
-                    .text_color(colors.faint)
-                    .child(shown),
-            )
+            .child(pick_cell)
             .child(
                 div()
                     .w(px(SIGN_WIDTH))
@@ -255,7 +555,9 @@ impl ReviewView {
                     .whitespace_normal()
                     .text_color(code_color)
                     .child(text),
-            );
+            )
+            .when(commentable, |row| row.child(add))
+            .when(cursor, |row| cursor_ring(row, colors));
 
         block_frame(element, false, false, colors)
     }
@@ -270,6 +572,21 @@ impl ReviewView {
 
         self.colors_of(file, cx)
     }
+}
+
+/// A comment or the comment box under a row of code, inside the block's frame.
+fn comment_frame(card: AnyElement, colors: &ThemeColors) -> AnyElement {
+    block_frame(
+        div()
+            .pl(px(NUMBER_COLUMN))
+            .pr(px(14.))
+            .pt(px(6.))
+            .pb(px(8.))
+            .child(card),
+        false,
+        false,
+        colors,
+    )
 }
 
 /// One row of a code block: its sides, and its rounded ends on the first and last row.

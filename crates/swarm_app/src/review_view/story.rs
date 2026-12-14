@@ -2,13 +2,17 @@
 //! steps on the lane rail.
 
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, ListState, Pixels, Role,
     SharedString, Stateful, Window, div, list, px,
 };
-use swarm_protocol::{DiffLineKind, FileChange, ReviewSource, StoryMark};
+use swarm_protocol::{
+    CommentAnchor, DiffLineKind, DiffSide, FileChange, LineAnchor, ReviewComment, ReviewSource,
+    StepAnchor, StoryMark,
+};
 use swarm_ui::fonts::MONO_FONT;
 use swarm_ui::prelude::*;
 use swarm_ui::roving::RovingGrid;
@@ -16,10 +20,13 @@ use swarm_ui::styles::focus_ring;
 use swarm_ui::{LaneRail, Scrollbar, ThemeColors, lane_rail_width};
 
 use super::{NAV_WIDTH, ReviewInput, ReviewView, cursor_ring, progress_meter, update_workspace};
-use crate::actions::{NextFlow, PreviousFlow, REVIEW_STORY_CONTEXT, ToggleStep};
+use crate::actions::{
+    CommentOnStep, NextFlow, NextLine, PreviousFlow, PreviousLine, REVIEW_STORY_CONTEXT, ToggleStep,
+};
 use crate::markdown::{self, Markdown};
 use crate::model::TaskId;
-use crate::story_model::StoryModel;
+use crate::review_model::{hunk_anchor, side_of};
+use crate::story_model::{Decisions, StoryModel};
 use swarm_ui::a11y::accessible;
 
 mod code;
@@ -50,6 +57,97 @@ pub(crate) enum Mode {
 pub(crate) enum Page {
     Overview,
     Flow(usize),
+    /// The comments on steps that left the story.
+    Outdated,
+}
+
+/// A row of the code of a step: its block, hunk and line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StoryLine {
+    step: usize,
+    block: usize,
+    hunk: usize,
+    line: usize,
+}
+
+/// The comments the page shows, and where the comment box is open.
+#[derive(Clone, Default)]
+pub(super) struct Notes {
+    comments: Rc<[ReviewComment]>,
+    open: Option<CommentAnchor>,
+}
+
+impl Notes {
+    /// The root comments made on Merged, which the story shows.
+    fn roots(&self) -> impl Iterator<Item = (usize, &ReviewComment)> {
+        self.comments.iter().enumerate().filter(|(_, comment)| {
+            comment.parent.is_none() && comment.source == ReviewSource::Merged
+        })
+    }
+
+    /// The line comments on a row of a block, as indexes into the comments.
+    fn on_line(&self, path: &str, side: DiffSide, number: u32) -> Vec<usize> {
+        self.roots()
+            .filter(|(_, comment)| {
+                !comment.outdated
+                    && comment.anchor.line().is_some_and(|anchor| {
+                        anchor.path == Path::new(path)
+                            && anchor.side == side
+                            && anchor.line == number
+                    })
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The comments on a step, or on the story for `None`.
+    pub(super) fn on_step(&self, step: Option<&str>) -> Vec<usize> {
+        self.roots()
+            .filter(|(_, comment)| {
+                !comment.outdated
+                    && comment
+                        .anchor
+                        .step()
+                        .is_some_and(|anchor| anchor.step.as_deref() == step)
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The comments on steps that the story lost.
+    pub(super) fn outdated(&self) -> Vec<usize> {
+        self.roots()
+            .filter(|(_, comment)| {
+                comment.outdated
+                    && comment
+                        .anchor
+                        .step()
+                        .is_some_and(|anchor| anchor.step.is_some())
+            })
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    /// The box is open on this row.
+    fn box_on_line(&self, path: &str, side: DiffSide, number: u32, text: &str) -> bool {
+        self.open
+            .as_ref()
+            .and_then(CommentAnchor::line)
+            .is_some_and(|anchor| {
+                anchor.path == Path::new(path)
+                    && anchor.side == side
+                    && anchor.line == number
+                    && anchor.text == text
+            })
+    }
+
+    /// The box is open on this step, or on the story for `None`.
+    pub(super) fn box_on_step(&self, step: Option<&str>) -> bool {
+        self.open
+            .as_ref()
+            .and_then(CommentAnchor::step)
+            .is_some_and(|anchor| anchor.step.as_deref() == step)
+    }
 }
 
 /// Where the user stands in the story of one task.
@@ -60,9 +158,17 @@ struct TaskStory {
     selected: usize,
     /// At most one step is open.
     open: Option<usize>,
+    /// The row of the open step's code that the line keys stand on.
+    cursor: Option<StoryLine>,
     /// The folded blocks the user opened with Show, as (step, block).
     shown: HashSet<(usize, usize)>,
-    /// The story these belong to. Another story clears `shown`.
+    /// The dismissed findings the user opened with Show, as indexes into the findings.
+    shown_findings: HashSet<usize>,
+    /// The story finding that is open on Overview.
+    open_finding: Option<usize>,
+    /// The To decide list shows every row.
+    all_decide: bool,
+    /// The story these belong to. Another story clears `shown` and the findings.
     seen: Option<Rc<swarm_protocol::StoryView>>,
 }
 
@@ -81,6 +187,11 @@ enum Item {
     Header,
     Step(usize),
     What(usize),
+    /// A finding of the step: an index into the findings of the story.
+    Finding {
+        step: usize,
+        finding: usize,
+    },
     CodeCaption(usize),
     BlockHeader {
         step: usize,
@@ -115,6 +226,20 @@ enum Item {
         step: usize,
         test: usize,
     },
+    /// A line comment under its row; `comment` indexes the comments of the input.
+    Thread {
+        step: usize,
+        comment: usize,
+    },
+    /// The comment box under its row.
+    Composer(usize),
+    CommentsCaption(usize),
+    /// A step comment.
+    StepThread {
+        step: usize,
+        comment: usize,
+    },
+    StepComposer(usize),
     Actions(usize),
 }
 
@@ -128,14 +253,32 @@ impl Item {
             | Self::CodeCaption(step)
             | Self::BlockEnd(step)
             | Self::TestsCaption(step)
+            | Self::Composer(step)
+            | Self::CommentsCaption(step)
+            | Self::StepComposer(step)
             | Self::Actions(step)
             | Self::BlockHeader { step, .. }
+            | Self::Finding { step, .. }
             | Self::Hunk { step, .. }
             | Self::Line { step, .. }
             | Self::Note { step, .. }
             | Self::Folded { step, .. }
-            | Self::Test { step, .. } => Some(step),
+            | Self::Test { step, .. }
+            | Self::Thread { step, .. }
+            | Self::StepThread { step, .. } => Some(step),
         }
+    }
+
+    /// Comments, the comment box and findings can change height without the item changing.
+    fn is_live(self) -> bool {
+        matches!(
+            self,
+            Self::Finding { .. }
+                | Self::Thread { .. }
+                | Self::Composer(_)
+                | Self::StepThread { .. }
+                | Self::StepComposer(_)
+        )
     }
 }
 
@@ -146,6 +289,8 @@ struct Parsed {
     overview: Option<Rc<Markdown>>,
     summaries: Vec<Rc<Markdown>>,
     whats: Vec<Rc<Markdown>>,
+    /// The bodies of the findings.
+    findings: Vec<Rc<Markdown>>,
 }
 
 impl Parsed {
@@ -170,6 +315,12 @@ impl Parsed {
             .collect();
         self.whats = (0..model.steps.len())
             .map(|index| parse(model.step(index).map_or("", |step| step.what.as_str())))
+            .collect();
+        self.findings = model
+            .story
+            .findings
+            .iter()
+            .map(|finding| parse(&finding.body))
             .collect();
     }
 }
@@ -208,7 +359,7 @@ impl StoryState {
 
     /// Takes what the workspace shows now. A new story is parsed again, and the steps list
     /// keeps its place. A new check only works out the reviewed steps again.
-    pub(super) fn sync(&mut self, input: &ReviewInput) {
+    pub(super) fn sync(&mut self, input: &ReviewInput, notes: &Notes) {
         let task_changed = self.task != Some(input.task);
         let story_changed = task_changed || self.seen != input.story;
         let marks_changed = story_changed || self.marks != input.story_marks;
@@ -230,6 +381,13 @@ impl StoryState {
         if marks_changed {
             self.marks.clone_from(&input.story_marks);
         }
+        if let Some(model) = self.model.as_mut() {
+            let decisions = Decisions::new(&input.story_dismissed, &input.comments);
+
+            if *model.decisions() != decisions {
+                Rc::make_mut(model).set_decisions(decisions);
+            }
+        }
 
         // The mode is picked once, when the Merged diff and the story read are both known.
         let fingerprint = input.diff.as_ref().map(|diff| diff.fingerprint);
@@ -250,7 +408,11 @@ impl StoryState {
                     page: Page::Overview,
                     selected: 0,
                     open: None,
+                    cursor: None,
                     shown: HashSet::new(),
+                    shown_findings: HashSet::new(),
+                    open_finding: None,
+                    all_decide: false,
                     seen: input.story.clone(),
                 },
             );
@@ -269,17 +431,19 @@ impl StoryState {
         let new_story = state.seen != input.story;
         if new_story {
             state.shown.clear();
+            state.shown_findings.clear();
+            state.open_finding = None;
+            state.all_decide = false;
             state.seen.clone_from(&input.story);
         }
 
-        if marks_changed || fresh || new_story {
-            if story_changed || fresh {
-                clamp(state, &model);
-            }
-
-            let items = build_items(&model, state);
-            self.set_items(items, fresh || task_changed || self.items.is_empty());
+        if story_changed || fresh {
+            clamp(state, &model);
         }
+        settle(state, notes);
+
+        let items = build_items(&model, state, notes);
+        self.set_items(items, fresh || task_changed || self.items.is_empty());
     }
 
     /// The story is shown instead of the files.
@@ -315,9 +479,19 @@ impl StoryState {
             .zip(items[before..].iter().rev())
             .take_while(|(a, b)| a == b)
             .count();
+        let replaced = before..items.len() - after;
 
-        self.list
-            .splice(before..old.len() - after, items.len() - before - after);
+        if !replaced.is_empty() || old.len() != items.len() {
+            self.list.splice(before..old.len() - after, replaced.len());
+        }
+
+        // Kept live items can change height without changing themselves.
+        for (index, item) in items.iter().enumerate() {
+            if item.is_live() && !replaced.contains(&index) {
+                self.list.remeasure_items(index..index + 1);
+            }
+        }
+
         self.items = items.into();
     }
 
@@ -349,9 +523,21 @@ fn clamp(state: &mut TaskStory, model: &StoryModel) {
     }
 }
 
+/// Drops what the notes no longer hold: the Outdated page without comments, and a line
+/// cursor outside the open step.
+fn settle(state: &mut TaskStory, notes: &Notes) {
+    if state.page == Page::Outdated && notes.outdated().is_empty() {
+        state.page = Page::Overview;
+    }
+
+    state.cursor = state
+        .cursor
+        .filter(|cursor| state.open == Some(cursor.step));
+}
+
 /// The items of the page: nothing on Overview, else the header, the steps and the content
 /// of the open step.
-fn build_items(model: &StoryModel, state: &TaskStory) -> Vec<Item> {
+fn build_items(model: &StoryModel, state: &TaskStory, notes: &Notes) -> Vec<Item> {
     let Page::Flow(flow) = state.page else {
         return Vec::new();
     };
@@ -361,14 +547,20 @@ fn build_items(model: &StoryModel, state: &TaskStory) -> Vec<Item> {
         items.push(Item::Step(step));
 
         if state.open == Some(step) {
-            open_items(model, state, step, &mut items);
+            open_items(model, state, step, notes, &mut items);
         }
     }
 
     items
 }
 
-fn open_items(model: &StoryModel, state: &TaskStory, step: usize, items: &mut Vec<Item>) {
+fn open_items(
+    model: &StoryModel,
+    state: &TaskStory,
+    step: usize,
+    notes: &Notes,
+    items: &mut Vec<Item>,
+) {
     let Some(data) = model.step(step) else {
         return;
     };
@@ -376,6 +568,10 @@ fn open_items(model: &StoryModel, state: &TaskStory, step: usize, items: &mut Ve
     if !data.what.trim().is_empty() {
         items.push(Item::What(step));
     }
+    items.extend(model.findings_of(step).iter().map(|finding| Item::Finding {
+        step,
+        finding: *finding,
+    }));
 
     let Some(code) = model.code(step) else {
         return;
@@ -383,6 +579,8 @@ fn open_items(model: &StoryModel, state: &TaskStory, step: usize, items: &mut Ve
     if !code.blocks.is_empty() {
         items.push(Item::CodeCaption(step));
     }
+
+    let mut boxed = false;
 
     for (block, data) in code.blocks.iter().enumerate() {
         let other = model.reviewed_elsewhere(step, block);
@@ -395,7 +593,7 @@ fn open_items(model: &StoryModel, state: &TaskStory, step: usize, items: &mut Ve
         }
 
         items.push(Item::BlockHeader { step, block });
-        block_items(step, block, data, items);
+        block_items((step, block), data, (notes, &mut boxed), items);
         items.push(Item::BlockEnd(step));
     }
 
@@ -404,13 +602,29 @@ fn open_items(model: &StoryModel, state: &TaskStory, step: usize, items: &mut Ve
         items.extend((0..data.tests.len()).map(|test| Item::Test { step, test }));
     }
 
+    let threads = notes.on_step(Some(&data.id));
+    let boxed = notes.box_on_step(Some(&data.id));
+    if !threads.is_empty() || boxed {
+        items.push(Item::CommentsCaption(step));
+        items.extend(
+            threads
+                .into_iter()
+                .map(|comment| Item::StepThread { step, comment }),
+        );
+        if boxed {
+            items.push(Item::StepComposer(step));
+        }
+    }
+
     items.push(Item::Actions(step));
 }
 
+/// The rows of a block, each followed by the comments on it and by the comment box when
+/// it is open there. `boxed` tells that the box already has its place in the step.
 fn block_items(
-    step: usize,
-    block: usize,
+    (step, block): (usize, usize),
     data: &swarm_protocol::StoryBlock,
+    (notes, boxed): (&Notes, &mut bool),
     items: &mut Vec<Item>,
 ) {
     let note = |note| Item::Note { step, block, note };
@@ -427,14 +641,14 @@ fn block_items(
         items.push(note(BlockNote::Mode(old, new)));
     }
 
-    for (hunk, data) in data.hunks.iter().enumerate() {
+    for (hunk, rows) in data.hunks.iter().enumerate() {
         if hunk > 0 {
             items.push(Item::Hunk { step, block, hunk });
         }
 
-        let (mut old, mut new) = (data.old_start, data.new_start);
+        let (mut old, mut new) = (rows.old_start, rows.new_start);
 
-        for (line, row) in data.lines.iter().enumerate() {
+        for (line, row) in rows.lines.iter().enumerate() {
             let numbers = match row.kind {
                 DiffLineKind::Context => (old, new),
                 DiffLineKind::Deleted => (old, 0),
@@ -457,6 +671,26 @@ fn block_items(
                 old: numbers.0,
                 new: numbers.1,
             });
+
+            let Some(side) = side_of(row.kind) else {
+                continue;
+            };
+            let number = if side == DiffSide::Old {
+                numbers.0
+            } else {
+                numbers.1
+            };
+
+            items.extend(
+                notes
+                    .on_line(&data.path, side, number)
+                    .into_iter()
+                    .map(|comment| Item::Thread { step, comment }),
+            );
+            if !*boxed && notes.box_on_line(&data.path, side, number, &row.text) {
+                items.push(Item::Composer(step));
+                *boxed = true;
+            }
         }
     }
 
@@ -564,6 +798,17 @@ impl ReviewView {
         if let Some(step) = second {
             self.story_toggle_step(step, cx);
         }
+
+        let story_finding = match (page, self.story.model.as_ref()) {
+            (Page::Overview, Some(model)) => model
+                .to_decide()
+                .into_iter()
+                .find(|finding| model.finding_step(*finding).is_none()),
+            _ => None,
+        };
+        if let Some(finding) = story_finding {
+            self.story_toggle_finding_row(finding, cx);
+        }
     }
 
     /// Shows a page of the story, as a click on its row in the left column does.
@@ -590,15 +835,58 @@ impl ReviewView {
         let (Some(task), Some(model)) = (self.task(), self.story.model.clone()) else {
             return;
         };
+        let notes = self.story_notes();
         let Some(state) = self.story.tasks.get_mut(&task) else {
             return;
         };
 
         edit(state, &model);
-        let items = build_items(&model, state);
+        settle(state, &notes);
+        let items = build_items(&model, state, &notes);
 
         self.story.set_items(items, reset);
         cx.notify();
+    }
+
+    /// The comments and the comment box, which the items hold places for.
+    pub(super) fn story_notes(&self) -> Notes {
+        Notes {
+            comments: self
+                .input
+                .as_ref()
+                .map_or_else(|| Rc::from([]), |input| Rc::clone(&input.comments)),
+            open: self.open_anchor().cloned(),
+        }
+    }
+
+    /// Puts the items in step with the comments and the comment box, which changed. The
+    /// list keeps its place.
+    pub(super) fn story_refresh(&mut self) {
+        let (Some(task), Some(model)) = (self.task(), self.story.model.clone()) else {
+            return;
+        };
+        let notes = self.story_notes();
+        let Some(state) = self.story.tasks.get_mut(&task) else {
+            return;
+        };
+
+        settle(state, &notes);
+        let items = build_items(&model, state, &notes);
+
+        self.story.set_items(items, false);
+    }
+
+    /// Scrolls the steps list to the comment box of the open step.
+    pub(super) fn story_reveal_composer(&self) {
+        let position = self
+            .story
+            .items
+            .iter()
+            .position(|item| matches!(item, Item::Composer(_) | Item::StepComposer(_)));
+
+        if let Some(position) = position {
+            self.story.list.scroll_to_reveal_item(position);
+        }
     }
 
     /// Shows a page. A flow starts with its first step selected and nothing open.
@@ -695,6 +983,304 @@ impl ReviewView {
         self.story_update(false, cx, |state, _| {
             state.shown.insert((step, block));
         });
+    }
+
+    /// Shows or folds the full card of a dismissed finding.
+    fn story_show_finding_card(&mut self, finding: usize, shown: bool, cx: &mut Context<Self>) {
+        self.story_update(false, cx, |state, _| {
+            if shown {
+                state.shown_findings.insert(finding);
+            } else {
+                state.shown_findings.remove(&finding);
+            }
+        });
+    }
+
+    /// Marks a finding as not an issue, or takes the mark back. The workspace keeps it.
+    fn story_set_dismissed(&mut self, finding: usize, dismissed: bool, cx: &mut Context<Self>) {
+        let (Some(task), Some(model)) = (self.task(), self.story.model.as_ref()) else {
+            return;
+        };
+        let Some(id) = model.finding(finding).map(|data| data.id.clone()) else {
+            return;
+        };
+
+        // The card goes back to its folded or full state with the change.
+        self.story_show_finding_card(finding, false, cx);
+        update_workspace(&self.workspace, cx, move |workspace, cx| {
+            workspace.set_finding_dismissed(task, id, dismissed, cx);
+        });
+    }
+
+    /// Raise it: opens the comment box with the finding's text, on its step or on the story.
+    fn story_raise_finding(&mut self, finding: usize, cx: &mut Context<Self>) {
+        let Some(model) = self.story.model.clone() else {
+            return;
+        };
+        let Some(data) = model.finding(finding) else {
+            return;
+        };
+        let step = model.finding_step(finding);
+        let (id, title) = match step.and_then(|step| model.step(step)) {
+            Some(step) => (Some(step.id.clone()), step.title.clone()),
+            None => (None, model.story.title.clone()),
+        };
+        let code = if data.code.is_empty() {
+            step.and_then(|step| model.step(step))
+                .map(|step| step.code.clone())
+                .unwrap_or_default()
+        } else {
+            data.code.clone()
+        };
+        let anchor = StepAnchor {
+            step: id,
+            title,
+            code,
+            finding: Some(data.id.clone()),
+        };
+        let text = format!("{}\n\n{}", data.title, data.body);
+
+        if let Some(step) = step {
+            self.story_update(false, cx, |state, _| {
+                state.selected = step;
+                state.open = Some(step);
+            });
+        }
+        self.open_step_composer(anchor, Some(text), cx);
+    }
+
+    /// Shows a finding: a finding of a step opens that step on its flow page, with the
+    /// card in view; a finding of the story opens in place on Overview.
+    pub(super) fn story_show_finding(
+        &mut self,
+        finding: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(model) = self.story.model.clone() else {
+            return;
+        };
+
+        if let Some(step) = model.finding_step(finding) {
+            let Some(at) = model.steps.get(step).copied() else {
+                return;
+            };
+
+            self.story_open_page(Page::Flow(at.flow), cx);
+            self.story_update(false, cx, |state, _| {
+                state.selected = step;
+                state.open = Some(step);
+            });
+
+            if let Some(position) = self.story.position_of(Item::Finding { step, finding }) {
+                self.story.list.scroll_to_reveal_item(position);
+            }
+        } else {
+            self.story_open_page(Page::Overview, cx);
+            self.story_update(false, cx, |state, _| state.open_finding = Some(finding));
+        }
+
+        window.focus(&self.story.focus, cx);
+    }
+
+    /// A story finding's row on Overview opens or closes in place. One is open at a time.
+    pub(super) fn story_toggle_finding_row(&mut self, finding: usize, cx: &mut Context<Self>) {
+        self.story_update(false, cx, |state, _| {
+            state.open_finding = if state.open_finding == Some(finding) {
+                None
+            } else {
+                Some(finding)
+            };
+        });
+    }
+
+    /// Show N more: the To decide list shows every row.
+    pub(super) fn story_show_all_decide(&mut self, cx: &mut Context<Self>) {
+        self.story_update(false, cx, |state, _| state.all_decide = true);
+    }
+
+    /// The Findings row: opens the next finding to decide after where the user is.
+    fn story_next_finding(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(state), Some(model)) = (self.story_state(), self.story.model.clone()) else {
+            return;
+        };
+        let after = match state.page {
+            Page::Flow(_) if state.open == Some(state.selected) => {
+                model.last_finding_through(state.selected)
+            }
+            Page::Flow(_) => state
+                .selected
+                .checked_sub(1)
+                .and_then(|step| model.last_finding_through(step)),
+            Page::Overview => state.open_finding,
+            Page::Outdated => None,
+        };
+
+        if let Some(next) = model.next_to_decide(after) {
+            self.story_show_finding(next, window, cx);
+        }
+    }
+
+    /// The commentable rows of the open step's code, with their place in the items.
+    fn story_code_rows(&self) -> Vec<(usize, StoryLine)> {
+        let (Some(state), Some(model)) = (self.story_state(), self.story.model.as_ref()) else {
+            return Vec::new();
+        };
+        let (Page::Flow(_), Some(open)) = (state.page, state.open) else {
+            return Vec::new();
+        };
+
+        self.story
+            .items
+            .iter()
+            .enumerate()
+            .filter_map(|(position, item)| {
+                let Item::Line {
+                    step,
+                    block,
+                    hunk,
+                    line,
+                    ..
+                } = *item
+                else {
+                    return None;
+                };
+                let row = model
+                    .code(step)?
+                    .blocks
+                    .get(block)?
+                    .hunks
+                    .get(hunk)?
+                    .lines
+                    .get(line)?;
+
+                (step == open && row.kind != DiffLineKind::NoNewline).then_some((
+                    position,
+                    StoryLine {
+                        step,
+                        block,
+                        hunk,
+                        line,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    fn story_set_cursor(&mut self, line: StoryLine, cx: &mut Context<Self>) {
+        if let Some(state) = self.task().and_then(|task| self.story.tasks.get_mut(&task)) {
+            state.cursor = Some(line);
+        }
+
+        cx.notify();
+    }
+
+    /// ↑ and ↓: the line cursor moves through the code of the open step and stops at its
+    /// ends. `false` when the step has no code to move through, so the key goes on.
+    pub(super) fn story_move_line(&mut self, step: isize, cx: &mut Context<Self>) -> bool {
+        let rows = self.story_code_rows();
+        let Some(last) = rows.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.story_state().and_then(|state| state.cursor);
+        let at = current.and_then(|cursor| rows.iter().position(|(_, line)| *line == cursor));
+        let target = at.map_or(0, |at| at.saturating_add_signed(step).min(last));
+
+        if let Some((position, line)) = rows.get(target).copied() {
+            self.story_set_cursor(line, cx);
+            self.story.list.scroll_to_reveal_item(position);
+        }
+
+        true
+    }
+
+    /// `c`: opens the comment box on the line cursor, else on the first row of the open
+    /// step's code.
+    pub(super) fn story_comment_on_line(&mut self, cx: &mut Context<Self>) {
+        let rows = self.story_code_rows();
+        let cursor = self.story_state().and_then(|state| state.cursor);
+        let line = cursor
+            .filter(|cursor| rows.iter().any(|(_, line)| line == cursor))
+            .or_else(|| rows.first().map(|(_, line)| *line));
+
+        if let Some(line) = line {
+            self.story_comment_row(line, cx);
+        }
+    }
+
+    /// Puts the cursor on a row of the code and opens the comment box under it.
+    fn story_comment_row(&mut self, line: StoryLine, cx: &mut Context<Self>) {
+        let Some(anchor) = self.story_line_anchor(line) else {
+            return;
+        };
+
+        self.story_set_cursor(line, cx);
+        self.open_box(CommentAnchor::Line(anchor), None, cx);
+    }
+
+    /// The anchor of a row of a step's code. The worktree is the one of the file with the
+    /// block's path in the Merged diff, else the one of its first file.
+    fn story_line_anchor(&self, at: StoryLine) -> Option<LineAnchor> {
+        let model = self.story.model.as_ref()?;
+        let block = model.code(at.step)?.blocks.get(at.block)?;
+        let hunk = block.hunks.get(at.hunk)?;
+        let side = side_of(hunk.lines.get(at.line)?.kind)?;
+
+        let path = Path::new(&block.path);
+        let files = &self.diff()?.files;
+        let worktree = &files
+            .iter()
+            .find(|file| file.path == path)
+            .or_else(|| files.first())?
+            .worktree;
+
+        hunk_anchor(worktree, path, hunk, at.line, side)
+    }
+
+    /// `⇧C`: opens the comment box on the selected step, and the step with it.
+    pub(super) fn story_comment_on_step(&mut self, cx: &mut Context<Self>) {
+        let Some((page, selected)) = self.story_state().map(|state| (state.page, state.selected))
+        else {
+            return;
+        };
+
+        if matches!(page, Page::Flow(_)) {
+            self.story_comment_step(selected, cx);
+        }
+    }
+
+    /// Opens a step and the comment box on it.
+    fn story_comment_step(&mut self, step: usize, cx: &mut Context<Self>) {
+        let Some(data) = self.story.model.as_ref().and_then(|model| model.step(step)) else {
+            return;
+        };
+        let anchor = StepAnchor {
+            step: Some(data.id.clone()),
+            title: data.title.clone(),
+            code: data.code.clone(),
+            finding: None,
+        };
+
+        self.story_update(false, cx, |state, _| {
+            state.selected = step;
+            state.open = Some(step);
+        });
+        self.open_step_composer(anchor, None, cx);
+    }
+
+    /// Opens the comment box on the story itself.
+    pub(super) fn story_comment_on_story(&mut self, cx: &mut Context<Self>) {
+        let Some(model) = self.story.model.as_ref() else {
+            return;
+        };
+        let anchor = StepAnchor {
+            step: None,
+            title: model.story.title.clone(),
+            code: Vec::new(),
+            finding: None,
+        };
+
+        self.open_step_composer(anchor, None, cx);
     }
 
     /// `v`: flips the check of the selected step.
@@ -796,6 +1382,8 @@ impl ReviewView {
         )
         .child(text(13.).flex_1().child("Overview"));
 
+        let findings = Self::findings_nav_row(&model, colors, cx);
+
         let flows = (0..model.flows.len()).map(|flow| {
             let title = model.story.flows[flow].title.clone();
             let (done, size) = model.flow_progress(flow);
@@ -852,7 +1440,8 @@ impl ReviewView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
-                    .child(overview),
+                    .child(overview)
+                    .children(findings),
             )
             .child(
                 text(12.)
@@ -877,6 +1466,7 @@ impl ReviewView {
                     .children(flows),
             )
             .children(Self::other_nav_row(&model, colors, cx))
+            .children(self.outdated_nav_row(page == Page::Outdated, colors, cx))
             .into_any_element()
     }
 
@@ -888,6 +1478,21 @@ impl ReviewView {
         page: Page,
         colors: &ThemeColors,
         cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        Self::nav_row_base(id, label, current, colors).on_click(cx.listener(
+            move |this, _: &ClickEvent, window, cx| {
+                this.story_open_page(page, cx);
+                window.focus(&this.story.focus, cx);
+            },
+        ))
+    }
+
+    /// A row of the left column without its click.
+    fn nav_row_base(
+        id: impl Into<gpui::ElementId> + Clone,
+        label: String,
+        current: bool,
+        colors: &ThemeColors,
     ) -> Stateful<Div> {
         let (active, soft, accent) = (colors.active, colors.soft, colors.accent);
         let selector: gpui::ElementId = id.clone().into();
@@ -905,10 +1510,52 @@ impl ReviewView {
             .when(current, |row| row.bg(active))
             .hover(move |style| style.bg(if current { active } else { soft }))
             .focus_visible(move |style| focus_ring(style, accent))
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-                this.story_open_page(page, cx);
-                window.focus(&this.story.focus, cx);
-            }))
+    }
+
+    /// The Findings row of the left column. `None` when the story has no findings.
+    fn findings_nav_row(
+        model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let total = model.story.findings.len();
+        if total == 0 {
+            return None;
+        }
+        let open = model.to_decide().len();
+
+        let (label, status) = if open > 0 {
+            let words = format!("{open} to decide");
+
+            (
+                format!("Findings, {words}"),
+                Tag::new(words).tone(TagTone::Warn).into_any_element(),
+            )
+        } else {
+            (
+                format!("Findings, {total}"),
+                mono(11.)
+                    .text_color(colors.faint)
+                    .child(total.to_string())
+                    .into_any_element(),
+            )
+        };
+
+        Some(
+            Self::nav_row_base("story-findings-row", label, false, colors)
+                .h(px(30.))
+                .items_center()
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                    this.story_next_finding(window, cx);
+                }))
+                .child(
+                    Icon::new(IconName::Flag)
+                        .size(IconSize::XSmall)
+                        .color(Color::Faint),
+                )
+                .child(text(13.).flex_1().child("Findings"))
+                .child(status),
+        )
     }
 
     /// The main area: the Overview page, or the flow page.
@@ -929,6 +1576,11 @@ impl ReviewView {
                 Role::Group,
                 "Overview",
                 self.story_overview(&model, window, colors, cx),
+            ),
+            Page::Outdated => (
+                Role::Group,
+                "Outdated",
+                self.story_outdated(&model, colors, cx),
             ),
             Page::Flow(_) => (
                 Role::List,
@@ -962,10 +1614,21 @@ impl ReviewView {
         )
         .key_context(REVIEW_STORY_CONTEXT)
         .track_focus(&focus)
-        .when(page == Page::Overview, |body| {
+        .when(!matches!(page, Page::Flow(_)), |body| {
             body.focus_visible(move |style| focus_ring(style, accent))
         })
         .on_action(cx.listener(|this, _: &ToggleStep, _, cx| this.story_toggle_open(cx)))
+        .on_action(cx.listener(|this, _: &CommentOnStep, _, cx| this.story_comment_on_step(cx)))
+        .on_action(cx.listener(|this, _: &PreviousLine, _, cx| {
+            if !this.story_move_line(-1, cx) {
+                cx.propagate();
+            }
+        }))
+        .on_action(cx.listener(|this, _: &NextLine, _, cx| {
+            if !this.story_move_line(1, cx) {
+                cx.propagate();
+            }
+        }))
         .on_action(cx.listener(|this, _: &PreviousFlow, _, cx| this.story_step_flow(-1, cx)))
         .on_action(cx.listener(|this, _: &NextFlow, _, cx| this.story_step_flow(1, cx)))
         .relative()
@@ -998,6 +1661,7 @@ impl ReviewView {
             return div().into_any_element();
         };
         let (selected, open) = (state.selected, state.open);
+        let line_cursor = state.cursor.is_some();
         let colors = cx.theme().colors().clone();
         let ring = self.story.focus.is_focused(window);
 
@@ -1024,6 +1688,7 @@ impl ReviewView {
                 (
                     selected == step,
                     selected == step && ring,
+                    selected == step && !line_cursor,
                     open == Some(step),
                 ),
                 (indent, first),
@@ -1037,7 +1702,7 @@ impl ReviewView {
         } else {
             let line = (!model.is_last(step)).then_some(at.lane);
             let rail = LaneRail::through(lanes, line);
-            let content = self.open_item(item, index, &model, &colors, cx);
+            let content = self.open_item(item, index, ring, &model, &colors, cx);
 
             rail_row(
                 rail,
@@ -1129,7 +1794,7 @@ impl ReviewView {
     )]
     fn step_row(
         (model, step, index): (&StoryModel, usize, usize),
-        (selected, ring, open): (bool, bool, bool),
+        (selected, ring, described, open): (bool, bool, bool, bool),
         (indent, first): (f32, bool),
         colors: &ThemeColors,
         cx: &mut Context<Self>,
@@ -1201,7 +1866,10 @@ impl ReviewView {
                 .role(Role::ListItem)
                 .aria_label(model.step_label(step, open))
                 .aria_selected(selected)
-                .when(selected, StatefulInteractiveElement::aria_active_descendant)
+                .when(
+                    described,
+                    StatefulInteractiveElement::aria_active_descendant,
+                )
                 .flex()
                 .items_start()
                 .gap(px(12.))
@@ -1234,6 +1902,17 @@ impl ReviewView {
                         .child(title)
                         .child(symbols),
                 )
+                .children(model.finding_count(step).map(|findings| {
+                    text(11.)
+                        .flex_none()
+                        .px(px(8.))
+                        .py(px(1.))
+                        .rounded_full()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.warn)
+                        .bg(colors.warn_bg)
+                        .child(findings)
+                }))
                 .child(
                     text(11.)
                         .flex_none()
@@ -1309,6 +1988,85 @@ fn card_slot(row: AnyElement, first: bool, last: bool, colors: &ThemeColors) -> 
 
 #[cfg(test)]
 impl ReviewView {
+    /// The item and the offset in it at the top of the story list.
+    pub(crate) fn story_scroll_top(&self) -> gpui::ListOffset {
+        self.story.list.logical_scroll_top()
+    }
+
+    /// Scrolls the story list to the item at `item`.
+    pub(crate) fn story_scroll_to(&self, item: usize) {
+        self.story.list.scroll_to(gpui::ListOffset {
+            item_ix: item,
+            offset_in_item: px(0.),
+        });
+    }
+
+    /// The row the line cursor stands on, as step, block, hunk and line.
+    pub(crate) fn story_cursor(&self) -> Option<(usize, usize, usize, usize)> {
+        let at = self.story_state()?.cursor?;
+
+        Some((at.step, at.block, at.hunk, at.line))
+    }
+
+    /// The items of the commentable rows of the open step's code.
+    pub(crate) fn story_row_items(&self) -> Vec<usize> {
+        self.story_code_rows()
+            .into_iter()
+            .map(|(position, _)| position)
+            .collect()
+    }
+
+    /// The item of the first row of the open step's code that has this kind.
+    pub(crate) fn story_row_of(&self, kind: DiffLineKind) -> Option<usize> {
+        let model = self.story.model.as_ref()?;
+
+        self.story_code_rows()
+            .into_iter()
+            .find_map(|(position, at)| {
+                let row = model
+                    .code(at.step)?
+                    .blocks
+                    .get(at.block)?
+                    .hunks
+                    .get(at.hunk)?
+                    .lines
+                    .get(at.line)?;
+
+                (row.kind == kind).then_some(position)
+            })
+    }
+
+    /// The line threads and the step threads that the items hold.
+    pub(crate) fn story_thread_items(&self) -> (usize, usize) {
+        let count =
+            |wanted: fn(&Item) -> bool| self.story.items.iter().filter(|i| wanted(i)).count();
+
+        (
+            count(|item| matches!(item, Item::Thread { .. })),
+            count(|item| matches!(item, Item::StepThread { .. })),
+        )
+    }
+
+    /// The findings that are neither raised nor dismissed, in story order.
+    pub(crate) fn story_to_decide(&self) -> Vec<usize> {
+        self.story
+            .model
+            .as_ref()
+            .map_or_else(Vec::new, |model| model.to_decide())
+    }
+
+    /// The story finding that is open on Overview.
+    pub(crate) fn story_open_finding(&self) -> Option<usize> {
+        self.story_state()?.open_finding
+    }
+
+    pub(crate) fn story_has_box_row(&self) -> bool {
+        self.story
+            .items
+            .iter()
+            .any(|item| matches!(item, Item::Composer(_) | Item::StepComposer(_)))
+    }
+
     pub(crate) fn story_has_fold(&self) -> bool {
         self.story
             .items
@@ -1345,7 +2103,7 @@ impl ReviewView {
             .is_some_and(|state| state.selected == step);
         let Some(row) = Self::step_row(
             (&model, step, step + 1),
-            (selected, false, false),
+            (selected, false, false, false),
             (4., false),
             &colors,
             cx,
