@@ -33,6 +33,8 @@ Write the plan under these headings. Swarm keeps your draft, so you can quit the
 
 **Send plan** stays off while the plan is empty or still the bare template.
 
+Only have an idea? Write it down and click **Grill me**. An agent asks you about it and writes the plan for you. See [From idea to plan](/swarm/docs/how-work-starts/#from-idea-to-plan).
+
 ## What happens next
 
 Swarm starts the Start orchestrator in your project folder, with your plan as its first message. The tab now shows its terminal. Answer its questions there.

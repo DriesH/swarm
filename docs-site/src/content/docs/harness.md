@@ -16,9 +16,9 @@ Every agent terminal gets these variables, and finds `swarm` on its `PATH`.
 | `SWARM_SOCKET` | The address `swarm` connects to. |
 | `SWARM_AGENT_ID` | The agent's number. |
 | `SWARM_AGENT_NAME` | The agent's name. |
-| `SWARM_TASK` | The task's number. The Start orchestrator has no task, so it does not get this. |
+| `SWARM_TASK` | The task's number. The Start orchestrator and the grill agent have no task, so they do not get this. |
 | `SWARM_TOKEN` | The agent's own secret. Swarm checks it on every call. |
-| `SWARM_ROLE` | `orchestrator`, `worker` or `start_orchestrator`. |
+| `SWARM_ROLE` | `orchestrator`, `worker`, `start_orchestrator` or `grill`. |
 | `SWARM_PORT`, `SWARM_PORTS` | The first port, and all ports separated by commas, of the task. Set only when the project reserves [ports](/swarm/docs/project-config/). A worker with its own worktree reserves its own block, and `spawn` fails when no block is free. |
 
 ## Who may call what
@@ -30,12 +30,13 @@ Swarm checks the caller's role on every call. A call from the wrong role fails w
 | **Orchestrator** (leads one task) | `spawn`, `send`, `agents`, `merge`, `stop`, `notify`, `confirm`, `task rename`, `pr draft`, `tile grow` and `tile shrink` for its workers, `commit`, `read`, `wait`, `terminal` |
 | **Worker** | `ask`, `report`, `tile grow` and `tile shrink` for itself, `commit`, `read`, `wait`, `terminal` |
 | **Start orchestrator** (splits your plan into tasks, then exits) | `task create`, `task list`, `task wait`, `read`, `wait`, `terminal` |
+| **Grill agent** (asks you about an idea and writes the plan, then exits) | `plan write`, `read`, `wait`, `terminal` |
 
-Every agent can run `swarm exit` in its shell. Only the Start orchestrator gets the matching MCP tool, `agent_exit`.
+Every agent can run `swarm exit` in its shell. Only the Start orchestrator and the grill agent get the matching MCP tool, `agent_exit`.
 
 - A worker cannot message another worker. It talks to its orchestrator with `ask` and `report`.
 - The orchestrator is the only agent that talks to its workers.
-- Every helper agent of an orchestrator is a worker started with `swarm spawn`. For a Claude Code orchestrator or Start orchestrator, Swarm denies the built-in `Agent` and `Workflow` tools. A Codex orchestrator gets the same rule in its prompt only. Workers keep their own subagents.
+- Every helper agent of an orchestrator is a worker started with `swarm spawn`. For a Claude Code orchestrator, Start orchestrator or grill agent, Swarm denies the built-in `Agent` and `Workflow` tools. A Codex orchestrator gets the same rule in its prompt only. Workers keep their own subagents.
 - Every agent can run process terminals. See [Terminals](#terminals) for who may read and stop them.
 
 :::note
@@ -100,6 +101,12 @@ The layout decides. It ignores the request for a tile the user minimized. No age
 | `swarm task wait <id>...` | `--until briefed\|done` (required) · `--timeout SECS` (default 100, at most 600) | Waits until every task is `briefed` (its orchestrator confirmed the brief) or `done`. Prints `timed out` and exits non-zero if not. |
 | `swarm exit` | – | Ends your agent. Call it when your work is done. |
 
+## Plan
+
+| Command | Who | Arguments and flags | What it does |
+|---|---|---|---|
+| `swarm plan write <file\|->` | Grill agent | a file, or `-` to read stdin | Replaces the plan draft of the project with the text. The user sees it at once in the plan editor. At most 64 KiB. Refused for empty text, and after the user stopped the agent. |
+
 ## Terminals
 
 Process terminals run a command an agent started, such as a dev server or a test run.
@@ -149,7 +156,8 @@ The `swarm` MCP server lists only the tools your role may call. A tool has the n
 | `task_create` | Start orchestrator | `brief`\*, `name`, `from`, `kind` |
 | `task_list` | Start orchestrator | – |
 | `task_wait` | Start orchestrator | `ids`\* (list of integers), `until`\* (`briefed` or `done`), `timeout_secs` |
-| `agent_exit` | Start orchestrator | – |
+| `plan_write` | Grill agent | `text`\* |
+| `agent_exit` | Start orchestrator, grill agent | – |
 | `read` | Everyone | – |
 | `wait` | Everyone | `timeout_secs` |
 | `terminal_spawn` | Everyone | `command`\* (list of strings), `name`, `size` (ignored), `cwd` |
@@ -179,4 +187,5 @@ Swarm sends these messages itself. They arrive like any other message, through `
 | `worker stopped` | The orchestrator | A worker failed to start, or its process ended. |
 | `comment` | The orchestrator | You left [review comments](/swarm/docs/review/). The orchestrator passes each one to the worker that owns the file. |
 | `pr draft` | The orchestrator | You asked for a [pull request](/swarm/docs/pull-requests/). It answers with `swarm pr draft`. |
+| `write plan` | The grill agent | You clicked **Write plan**. It writes the plan with `swarm plan write`, then runs `swarm exit`. |
 | `approval reset` | The orchestrator | The task changed after you [approved](/swarm/docs/review/#approve) it. The approval and the draft are gone. |

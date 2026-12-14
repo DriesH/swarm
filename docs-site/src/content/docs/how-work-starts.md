@@ -3,7 +3,28 @@ title: How work starts
 description: From a plan to tasks, orchestrators and workers, and how they talk.
 ---
 
-This page explains who does what once you send a plan: the Start orchestrator, task orchestrators, workers, and the messages between them.
+This page explains who does what once you send a plan: the Start orchestrator, task orchestrators, workers, and the messages between them. It starts with the grill agent, which helps you write the plan.
+
+## From idea to plan
+
+When you have an idea but no full plan yet, let an agent ask you about it. Write the idea in the plan editor, one line is enough, and click **Grill me**.
+
+Swarm starts the **grill agent** in your project folder, with your idea as its first message. It is the agent you picked in **Orchestrator**. The Start tab shows its terminal on the left and the plan on the right.
+
+- The grill agent asks one question at a time, with the answer it recommends. Answer in its terminal.
+- When the code can answer a question, it reads the code instead of asking you.
+- It writes the plan under the headings of the plan template, and writes it again when an answer changes it. Each write shows at once. The header says when it last wrote, such as **grill · 2m ago**.
+- The plan is read-only while the grill agent runs.
+- It never writes code and never makes tasks.
+
+The grill agent ends by itself when every feature has a definition of done. To end it sooner:
+
+- Click **Write plan**. The agent writes the plan with what it knows, then ends. It can finish its current step first. A Codex agent gets the request when it is idle.
+- Click the close button on its tile. The agent stops at once, and the plan keeps the last version it wrote.
+
+Then the plan is yours again. Edit it and click **Send plan**.
+
+A project has one grill agent at a time, and it never runs together with the Start orchestrator.
 
 ## From plan to tasks
 
@@ -98,6 +119,7 @@ An agent that stays **Idle** or **Done** for the time in **Settings › Agents �
 Idle stop never stops:
 
 - the Start orchestrator
+- the grill agent
 - an orchestrator while one of its workers runs
 - an agent with a process terminal of its own that still runs
 - an agent you are typing into
