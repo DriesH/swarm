@@ -13,7 +13,7 @@ A notice is a moment that needs you. The daemon decides when one happens. The ap
 |---|---|---|
 | **Needs a decision** | The orchestrator asks you something with `swarm notify` | The Terminals view, with that agent focused |
 | **Agent blocked** | Any agent, the Start orchestrator too, shows a permission, question or login prompt | The Terminals view, with that agent focused |
-| **Ready for review** | The task has at least one worker, the orchestrator is at rest and no worker is busy (working, blocked or starting). It fires once, and again only after a worker has worked again. It stays quiet right after the orchestrator used `swarm notify`. | [Review](/swarm/docs/review/) |
+| **Ready for review** | The task has at least one worker, the orchestrator is at rest and no worker is busy (working, blocked or starting). It fires once, and again only after a worker has worked again. It stays quiet right after the orchestrator used `swarm notify`. With **Write review stories** on, it waits for the [review story](/swarm/docs/how-work-starts/#review-stories). | [Review](/swarm/docs/review/) |
 | **Agent failed** | An agent fails to start, reports a failure, or its process ends with an error. A stop you asked for does not count. One error spell gives one notice. | The Terminals view, with that agent focused |
 
 The notification body gives the project, the task and a short text, for example `swarm · terminal-renderer: Allow cargo test?`. The **Open** action does the same as a click. A notification for a task Swarm no longer shows only brings the window back.

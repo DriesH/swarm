@@ -2,7 +2,7 @@
 
 ## 1. Status and how to pick it up
 
-Agreed on 2026-11-18, for after v1: phase 11 in `docs/ROADMAP.md`. Slice 1, plan grilling, is built. The rest is not. This doc is the spec. ADR 0013 records why stories are data that the daemon checks.
+Agreed on 2026-11-18, for after v1: phase 11 in `docs/ROADMAP.md`. Slices 1 (plan grilling) and 2 (story data and check) are built. The rest is not. This doc is the spec. ADR 0013 records why stories are data that the daemon checks.
 
 Line numbers drift. Search by name.
 
@@ -26,8 +26,8 @@ Line numbers drift. Search by name.
 Each slice ships on its own.
 
 1. **Plan grilling** (section 5). Small: a prompt, one harness call and a split Start tab.
-2. **Story data and check** (6.1–6.4). The schema, `story post` and its check, the story writer prompt and the trigger. No UI; test with the CLI.
-3. **Story view** (6.5–6.6). **Story | Files** on Merged, flows, the lane rail, steps, code, step checks and keys.
+2. **Story data and check** (6.1–6.4). The schema, `story post` and its check, the story writer prompt and the trigger. No UI; test with the CLI. `story_marks` moved to slice 3, where it is used.
+3. **Story view** (6.5–6.6). **Story | Files** on Merged, flows, the lane rail, steps, code, step checks and keys, and the `story_marks` table.
 4. **Comments and findings** (6.7–6.8).
 5. **Out of date and refresh** (6.9).
 
@@ -176,7 +176,7 @@ A story is JSON that an agent posts for the Merged diff of a task at one commit.
 - `tests`: optional.
 - `other`: changes that belong to no flow, each with a short reason.
 - `findings`: possible problems. `step` and `code` are optional.
-- Ids are unique within their list.
+- Ids are unique within their list. Step ids are unique across the whole story, because findings and reviewed marks name a step by its id alone.
 - `swarm story schema` prints the JSON Schema, so the prompt stays short.
 
 ### 6.2 `story post` and the check
@@ -196,7 +196,10 @@ The check:
 - Every path and line range exists in the file at HEAD, also those of tests.
 - **Coverage**: every changed line is covered.
   - An added line is covered when a `code` range holds its new line number.
-  - A deleted line is covered when a range holds the new line just after it, or the line just before it at the end of the file.
+  - A deleted line that added lines replace is covered with those added lines.
+  - Any other deleted line is covered when a range holds the new line just after it, or the line just before it at the end of the file.
+  - A deleted, binary or mode-only file, a submodule, or a file emptied to 0 lines needs a ref without `lines` or an entry in `other`.
+  - The code refs of findings cover nothing.
   - A whole-file ref covers every change in that file.
   - A file in `other` is covered as a whole. Lock and generated files are expected there.
 
@@ -204,8 +207,8 @@ Limits to start with: 1 MiB per story, 30 flows, 50 steps per flow, 8 lanes.
 
 ### 6.3 The story writer
 
-- **Trigger**: when the daemon would send "ready for review", the Merged diff has changes and there is no current story, the daemon first sends the orchestrator a `story` message. The orchestrator spawns a fresh worker with the `story.md` prompt: the **story writer**. It reads the Merged diff with git, posts the story and reports done.
-- The **ready for review** notice waits until the story is posted, or until the story writer stops without one.
+- **Trigger**: when the daemon would send "ready for review", the Merged diff has changes and there is no current story, the daemon first sends the orchestrator a `story` message. The orchestrator runs `swarm story start` (orchestrator only), which starts a fresh worker with the `story.md` prompt: the **story writer**. Swarm names it (`story`, `story-2`, …) and writes its brief: the base and head commits and the task's brief. The agents row keeps `story_writer`, so a resumed story writer gets `story.md` again. `story start` is refused while a story writer of the task is still working; an idle or stopped one does not block a new round. It reads the Merged diff with git, posts the story and reports done.
+- The **ready for review** notice waits until the story is posted, or until the story writer stops without one. Swarm asks once per Merged fingerprint: when the swarm rests again and the story was already asked for that fingerprint, the notice goes out with or without a story. So an orchestrator that ignores the message cannot hold the notice back.
 - **Setting**: Settings › General › **Write review stories**, on by default. When it is off, Review shows Files only.
 - The story writer gets the diff, the task's brief and the commit messages. A fresh context describes what the code does, not what the workers meant to do.
 
@@ -221,7 +224,7 @@ Limits to start with: 1 MiB per story, 30 flows, 50 steps per flow, 8 lanes.
 ### 6.4 Storage
 
 - `stories`: task, commit, the Merged fingerprint it was checked against, the JSON, the agent and the time. One current story per task; a new post replaces it.
-- `story_marks`: task, step id, a digest of the step's code at its commit, reviewed. It works like `review_marks`.
+- `story_marks` (slice 3): task, step id, a digest of the step's code at its commit, reviewed. It works like `review_marks`.
 
 ### 6.5 Story view
 
@@ -316,7 +319,7 @@ Design: boards "Out of date A — banner and marked steps (chosen)" and "Out of 
 - `GLOSSARY.md`: Grill agent, Story, Flow, Step, Lane, Finding and Story writer. Plan, Review and Comment are updated.
 - `docs/PLAN.md`: "How work starts", "Prompts" and "Review".
 - `docs/ROADMAP.md`: phase 11.
-- Docs website: "From idea to plan" in `how-work-starts.md`, and the grill agent in `harness.md`. Still to write: the stories page. UI copy stays labels only.
+- Docs website: "From idea to plan" and "Review stories" in `how-work-starts.md`; the grill agent, the story commands and the check in `harness.md`; **Write review stories** in `settings.md`. Still to write, with slice 3: the story view in `review.md`. UI copy stays labels only.
 
 ## 8. Open details
 
