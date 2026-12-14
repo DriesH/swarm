@@ -13,6 +13,7 @@ mod icon;
 mod icon_button;
 mod kbd;
 mod label;
+mod lane_rail;
 mod list_row;
 mod live_region;
 mod menu;
@@ -57,6 +58,7 @@ pub use icon::*;
 pub use icon_button::*;
 pub use kbd::*;
 pub use label::*;
+pub use lane_rail::*;
 pub use list_row::*;
 pub use live_region::*;
 pub use menu::*;
@@ -132,6 +134,7 @@ pub fn all_components() -> Vec<ComponentEntry> {
         ComponentEntry::of::<HoneyFill>(),
         ComponentEntry::of::<PixelBee>(),
         ComponentEntry::of::<DotGrid>(),
+        ComponentEntry::of::<LaneRail>(),
         ComponentEntry::of::<ConfirmRow>(),
         ComponentEntry::of::<ProjectTile>(),
         ComponentEntry::of::<TileFrame>(),

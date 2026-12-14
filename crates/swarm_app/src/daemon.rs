@@ -393,6 +393,7 @@ impl Workspace {
     ) {
         self.daemon = Some(client.clone());
         self.forget_comment_listing();
+        self.story_sync = crate::story_model::StorySync::default();
         self.retry_plan_loads(cx);
         Self::watch_events(&client, cx);
         crate::system_check::stop_stale_fixes(&client, terminals);
@@ -537,6 +538,9 @@ impl Workspace {
         });
         Self::forward(client.plan_draft_events(), cx, |workspace, event, _, cx| {
             workspace.plan_draft_changed(event, cx);
+        });
+        Self::forward(client.story_events(), cx, |workspace, task, _, cx| {
+            workspace.story_changed(task, cx);
         });
         Self::forward(client.usage_events(), cx, |workspace, usage, _, cx| {
             workspace.usage_changed(usage, cx);

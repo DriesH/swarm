@@ -20,6 +20,7 @@ gpui_platform.workspace = true
 image.workspace = true
 log.workspace = true
 pulldown-cmark.workspace = true
+serde_json.workspace = true
 swarm_creatures.workspace = true
 swarm_layout.workspace = true
 swarm_protocol.workspace = true

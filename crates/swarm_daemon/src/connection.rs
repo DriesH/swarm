@@ -215,6 +215,10 @@ fn new_nonce() -> Option<String> {
     Some(nonce)
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one arm per request group reads best in one match"
+)]
 fn handle(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Request) {
     let (terminals, projects) = (&services.terminals, &services.projects);
 
@@ -311,6 +315,9 @@ fn handle(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Request) {
         | Request::SetReviewMarks { .. }
         | Request::CheckClose { .. }
         | Request::CloseTask { .. }) => handle_review(services, sink, request),
+        request @ (Request::TaskStory { .. } | Request::SetStoryMark { .. }) => {
+            handle_story(services, sink, request);
+        }
         request @ (Request::ListComments { .. }
         | Request::AddComment { .. }
         | Request::DeleteComment { .. }
@@ -1022,6 +1029,38 @@ fn handle_pull_requests(services: &Arc<Services>, sink: &Arc<ClientSink>, reques
                     call,
                     pull_requests::set_close_after_merge(&services, task, close),
                 );
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The review story of a task and the reviewed checks of its steps.
+fn handle_story(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Request) {
+    let projects = Arc::clone(&services.projects);
+
+    match request {
+        Request::TaskStory { call, task } => {
+            run_slow(sink, "task-story", call, move |sink| {
+                match projects.story_view(task) {
+                    Ok(story) => {
+                        sink.send_event(&Event::TaskStory { call, story });
+                    }
+                    Err(error) => send_error(sink, call, &error),
+                }
+            });
+        }
+        Request::SetStoryMark {
+            call,
+            task,
+            step,
+            digest,
+            reviewed,
+        } => {
+            run_slow(sink, "set-story-mark", call, move |sink| {
+                let saved = projects.set_story_mark(task, &step, digest, reviewed);
+
+                done_or_error(sink, call, saved.map_err(Into::into));
             });
         }
         _ => {}

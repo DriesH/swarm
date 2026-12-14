@@ -899,7 +899,13 @@ impl Calls {
         }
 
         match self.services.projects.post_story(task, caller.id, json)? {
-            StoryPosted::Kept { commit } => reply_with(json!({ "commit": commit })),
+            StoryPosted::Kept { commit } => {
+                self.services
+                    .clients
+                    .broadcast(&Event::StoryChanged { task });
+
+                reply_with(json!({ "commit": commit }))
+            }
             StoryPosted::Refused(problems) => refuse(problems.join("\n")),
         }
     }

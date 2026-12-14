@@ -12,8 +12,8 @@ use swarm_protocol::agent::InboxMessage;
 use swarm_protocol::{
     AgentId, AgentInfo, AgentKind, AgentLifecycle, AgentRole, AgentStatus, BranchSource, Catch,
     CommentAnchor, CommentId, CommentState, CreateTerminal, MessageId, MessageInfo, MessageKind,
-    NewComment, PrLink, ProjectId, ReviewComment, ReviewMark, TaskId, TaskInfo, TerminalId,
-    TerminalKind,
+    NewComment, PrLink, ProjectId, ReviewComment, ReviewMark, StoryMark, TaskId, TaskInfo,
+    TerminalId, TerminalKind,
 };
 use swarm_term::ExitStatus;
 
@@ -335,6 +335,13 @@ const MIGRATIONS: &[&str] = &[
         posted_at INTEGER NOT NULL
     )",
     "ALTER TABLE agents ADD COLUMN story_writer INTEGER NOT NULL DEFAULT 0",
+    // The steps of a review story the user marked reviewed, with the digest of their code.
+    "CREATE TABLE story_marks (
+        task INTEGER NOT NULL REFERENCES tasks(id),
+        step TEXT NOT NULL,
+        digest INTEGER NOT NULL,
+        PRIMARY KEY (task, step)
+    )",
 ];
 
 /// The hundredth merge is the one that makes the queen bee.
@@ -770,6 +777,10 @@ impl Store {
                 &format!("DELETE FROM stories WHERE task IN ({of_project})"),
                 params![project],
             )?;
+            store.connection.execute(
+                &format!("DELETE FROM story_marks WHERE task IN ({of_project})"),
+                params![project],
+            )?;
             // Merges stay: the count outlives the project, and no later task gets an id
             // of a deleted one.
             store
@@ -992,6 +1003,48 @@ impl Store {
             .transpose()
     }
 
+    /// The steps of the task's story marked reviewed, by step id.
+    pub fn story_marks(&self, task: TaskId) -> Result<Vec<StoryMark>, Error> {
+        let mut statement = self
+            .connection
+            .prepare("SELECT step, digest FROM story_marks WHERE task = ?1 ORDER BY step")?;
+        let rows = statement.query_map(params![to_row(task.0)?], |row| {
+            let digest: i64 = row.get(1)?;
+
+            Ok(StoryMark {
+                step: row.get(0)?,
+                digest: u64::from_ne_bytes(digest.to_ne_bytes()),
+            })
+        })?;
+
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// Marks the step reviewed with this digest, or clears its mark.
+    pub fn set_story_mark(
+        &self,
+        task: TaskId,
+        step: &str,
+        digest: u64,
+        reviewed: bool,
+    ) -> Result<(), Error> {
+        let task = to_row(task.0)?;
+
+        if reviewed {
+            self.connection.execute(
+                "INSERT OR REPLACE INTO story_marks (task, step, digest) VALUES (?1, ?2, ?3)",
+                params![task, step, i64::from_ne_bytes(digest.to_ne_bytes())],
+            )?;
+        } else {
+            self.connection.execute(
+                "DELETE FROM story_marks WHERE task = ?1 AND step = ?2",
+                params![task, step],
+            )?;
+        }
+
+        Ok(())
+    }
+
     /// The viewed and folded marks of a task.
     pub fn review_marks(&self, task: TaskId) -> Result<Vec<ReviewMark>, Error> {
         let mut statement = self.connection.prepare(
@@ -1127,6 +1180,10 @@ impl Store {
             "DELETE FROM stories WHERE task = ?1",
             params![to_row(task.0)?],
         )?;
+        self.connection.execute(
+            "DELETE FROM story_marks WHERE task = ?1",
+            params![to_row(task.0)?],
+        )?;
 
         let mut changed = Vec::new();
         for mut agent in self.list_agents(task)? {
@@ -1164,6 +1221,10 @@ impl Store {
         )?;
         self.connection.execute(
             "DELETE FROM stories WHERE task = ?1",
+            params![to_row(id.0)?],
+        )?;
+        self.connection.execute(
+            "DELETE FROM story_marks WHERE task = ?1",
             params![to_row(id.0)?],
         )?;
         self.connection
@@ -3928,6 +3989,81 @@ mod tests {
         store.remove_project(project.id).expect("removed");
 
         assert_eq!(rows(&store, "stories"), 0);
+    }
+
+    fn a_step_mark(step: &str, digest: u64) -> StoryMark {
+        StoryMark {
+            step: step.to_owned(),
+            digest,
+        }
+    }
+
+    #[test]
+    fn a_story_mark_is_kept_with_its_digest() {
+        let (store, task) = store_with_task();
+
+        store
+            .set_story_mark(task, "s2", u64::MAX, true)
+            .expect("mark");
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        assert_eq!(
+            store.story_marks(task).expect("marks"),
+            vec![a_step_mark("s1", 7), a_step_mark("s2", u64::MAX)]
+        );
+    }
+
+    #[test]
+    fn a_story_mark_is_cleared() {
+        let (store, task) = store_with_task();
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        store.set_story_mark(task, "s1", 7, false).expect("clear");
+
+        assert_eq!(store.story_marks(task).expect("marks"), Vec::new());
+    }
+
+    #[test]
+    fn a_story_mark_is_replaced_by_a_new_digest() {
+        let (store, task) = store_with_task();
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        store.set_story_mark(task, "s1", 8, true).expect("again");
+
+        assert_eq!(
+            store.story_marks(task).expect("marks"),
+            vec![a_step_mark("s1", 8)]
+        );
+    }
+
+    #[test]
+    fn deleting_a_task_removes_its_story_marks() {
+        let (store, task) = store_with_task();
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        store.delete_task(task).expect("deleted");
+
+        assert_eq!(rows(&store, "story_marks"), 0);
+    }
+
+    #[test]
+    fn closing_a_task_removes_its_story_marks() {
+        let (store, task) = store_with_task();
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        store.close_task(task).expect("close");
+
+        assert_eq!(rows(&store, "story_marks"), 0);
+    }
+
+    #[test]
+    fn removing_a_project_removes_the_story_marks_of_its_tasks() {
+        let (store, project, task) = project_with_a_closed_task();
+        store.set_story_mark(task, "s1", 7, true).expect("mark");
+
+        store.remove_project(project.id).expect("removed");
+
+        assert_eq!(rows(&store, "story_marks"), 0);
     }
 
     fn a_story(

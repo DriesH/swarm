@@ -21,8 +21,8 @@ use crate::{
     GH_SECS, GithubStatus, MergeMethod, MessageId, MessageInfo, NewComment, Notice, PUSH_SECS,
     Paths, PlanDraft, PrDraft, PrPanel, ProjectConfigFields, ProjectId, ProjectInfo, PromptInfo,
     PullRequest, RemoveCheck, Request, ReviewComment, ReviewMark, ReviewSource, StopError,
-    SwarmStats, SystemCheck, TaskBranchList, TaskDiff, TaskId, TaskInfo, TerminalId, TerminalInfo,
-    Usage, VERSION, check_private_dir, read, write,
+    StoryView, SwarmStats, SystemCheck, TaskBranchList, TaskDiff, TaskId, TaskInfo, TerminalId,
+    TerminalInfo, Usage, VERSION, check_private_dir, read, write,
 };
 
 /// A project's config file as the daemon read it.
@@ -153,6 +153,7 @@ struct Shared {
     comments: flume::Sender<CommentEvent>,
     pull_requests: flume::Sender<PrEvent>,
     plan_drafts: flume::Sender<PlanDraftEvent>,
+    stories: flume::Sender<TaskId>,
     usage: flume::Sender<Usage>,
     notices: flume::Sender<Notice>,
     tiles: flume::Sender<(AgentId, bool)>,
@@ -206,6 +207,7 @@ struct Inner {
     comment_events: flume::Receiver<CommentEvent>,
     pr_events: flume::Receiver<PrEvent>,
     plan_draft_events: flume::Receiver<PlanDraftEvent>,
+    story_events: flume::Receiver<TaskId>,
     usage_events: flume::Receiver<Usage>,
     notices: flume::Receiver<Notice>,
     tiles: flume::Receiver<(AgentId, bool)>,
@@ -312,6 +314,7 @@ impl Client {
         let (comment_sender, comment_receiver) = flume::unbounded();
         let (pr_sender, pr_receiver) = flume::unbounded();
         let (plan_draft_sender, plan_draft_receiver) = flume::unbounded();
+        let (story_sender, story_receiver) = flume::unbounded();
         let (usage_sender, usage_receiver) = flume::unbounded();
         let (notice_sender, notice_receiver) = flume::unbounded();
         let (tile_sender, tile_receiver) = flume::unbounded();
@@ -330,6 +333,7 @@ impl Client {
             comments: comment_sender,
             pull_requests: pr_sender,
             plan_drafts: plan_draft_sender,
+            stories: story_sender,
             usage: usage_sender,
             notices: notice_sender,
             tiles: tile_sender,
@@ -372,6 +376,7 @@ impl Client {
                 comment_events: comment_receiver,
                 pr_events: pr_receiver,
                 plan_draft_events: plan_draft_receiver,
+                story_events: story_receiver,
                 usage_events: usage_receiver,
                 notices: notice_receiver,
                 tiles: tile_receiver,
@@ -511,6 +516,11 @@ impl Client {
     /// Every `ChecksChanged` and `PrDraftChanged` the daemon sends. Use one consumer.
     pub fn pr_events(&self) -> flume::Receiver<PrEvent> {
         self.inner.pr_events.clone()
+    }
+
+    /// The task of every `StoryChanged` the daemon sends. Use one consumer.
+    pub fn story_events(&self) -> flume::Receiver<TaskId> {
+        self.inner.story_events.clone()
     }
 
     /// Every `PlanDraftChanged` the daemon sends. Use one consumer.
@@ -1034,6 +1044,37 @@ impl Client {
         )
     }
 
+    /// The review story of the task with the code of each step. `None` without a story.
+    pub fn task_story(&self, task: TaskId) -> Result<Option<StoryView>, ClientError> {
+        let timeout = self.reply_timeout.max(GIT_TIMEOUT);
+
+        match self.call_with_timeout(|call| Request::TaskStory { call, task }, None, timeout)? {
+            Event::TaskStory { story, .. } => Ok(story),
+            other => Err(unexpected("TaskStory", &other)),
+        }
+    }
+
+    /// Sets or clears the reviewed check of a story step.
+    pub fn set_story_mark(
+        &self,
+        task: TaskId,
+        step: &str,
+        digest: u64,
+        reviewed: bool,
+    ) -> Result<(), ClientError> {
+        self.done(
+            |call| Request::SetStoryMark {
+                call,
+                task,
+                step: step.to_owned(),
+                digest,
+                reviewed,
+            },
+            "SetStoryMark",
+            self.reply_timeout,
+        )
+    }
+
     /// Asks the orchestrator for a draft; it arrives through [`Client::pr_events`].
     pub fn draft_pr(&self, task: TaskId) -> Result<(), ClientError> {
         self.done(
@@ -1553,6 +1594,14 @@ fn read_events(
             Event::PrPanel { call, panel } => deliver(shared, call, Event::PrPanel { call, panel }),
             Event::ReviewMarks { call, marks } => {
                 deliver(shared, call, Event::ReviewMarks { call, marks });
+            }
+            Event::TaskStory { call, story } => {
+                deliver(shared, call, Event::TaskStory { call, story });
+            }
+            Event::StoryChanged { task } => {
+                if shared.stories.send(task).is_err() {
+                    log::debug!("story event has no listener");
+                }
             }
             Event::PrStatus { call, pull_request } => {
                 deliver(shared, call, Event::PrStatus { call, pull_request });

@@ -878,6 +878,8 @@ impl Fingerprint {
 pub struct DiffBudget {
     files: usize,
     lines: usize,
+    /// The most lines one file keeps.
+    per_file: usize,
 }
 
 impl Default for DiffBudget {
@@ -885,6 +887,18 @@ impl Default for DiffBudget {
         Self {
             files: DIFF_FILES,
             lines: DIFF_LINES,
+            per_file: DIFF_LINES_PER_FILE,
+        }
+    }
+}
+
+impl DiffBudget {
+    /// No cap on files or lines; for reading one file in full.
+    pub fn unlimited() -> Self {
+        Self {
+            files: usize::MAX,
+            lines: usize::MAX,
+            per_file: usize::MAX,
         }
     }
 }
@@ -1404,7 +1418,7 @@ impl Collector {
         let limit = if budget.files == 0 {
             0
         } else {
-            DIFF_LINES_PER_FILE.min(budget.lines)
+            budget.per_file.min(budget.lines)
         };
 
         Self {
@@ -2702,6 +2716,7 @@ mod tests {
             let mut budget = DiffBudget {
                 files: 10,
                 lines: 10,
+                per_file: DIFF_LINES_PER_FILE,
             };
             let files = worktree_diff(root, "HEAD", "HEAD", DiffScope::WorkingTree, &mut budget)
                 .expect("diff");

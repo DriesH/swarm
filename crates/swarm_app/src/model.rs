@@ -10,8 +10,8 @@ use swarm_protocol::{
     AgentStatus as DaemonAgentStatus, CheckState, ChecksRun, CommentEvent, DiffStat, FileStat,
     GithubCheck, GithubCheckState, GithubStatus, LocalCheck, MergeState, MessageId, MessageInfo,
     MessageKind, PrDraft, PrLink, PrState, ProjectInfo, PullRequest, ReviewComment, ReviewSource,
-    ReviewState, Reviewer, SubscriptionUsage, TaskDiff, TaskInfo, TerminalId as DaemonTerminalId,
-    TerminalInfo, Usage, UsageWindow,
+    ReviewState, Reviewer, StoryView, SubscriptionUsage, TaskDiff, TaskInfo,
+    TerminalId as DaemonTerminalId, TerminalInfo, Usage, UsageWindow,
 };
 use swarm_term::{BlockedKind, ExitStatus};
 use swarm_ui::prelude::Color;
@@ -772,6 +772,10 @@ pub(crate) struct FakeData {
     pub loaded: crate::review_model::LoadedFiles,
     /// The review comments of each task, oldest first, under [`FakeData::diff_id`].
     pub comments: HashMap<swarm_protocol::TaskId, Rc<[ReviewComment]>>,
+    /// The review story of each task that has one, under [`FakeData::diff_id`].
+    pub stories: HashMap<swarm_protocol::TaskId, Rc<StoryView>>,
+    /// The checks of each story, apart from the view so a check does not copy the code.
+    pub story_marks: HashMap<swarm_protocol::TaskId, Rc<[swarm_protocol::StoryMark]>>,
     /// The slugs of the Field guide creatures the user has caught.
     pub caught_creatures: Vec<String>,
 }
@@ -1276,6 +1280,8 @@ impl FakeData {
 
             self.comments.insert(task, comments.into());
         }
+
+        self.store_story(task, Some(crate::review_model::sample_story(task)), &[]);
     }
 
     /// What each worker of the sample task changed.
@@ -1729,6 +1735,80 @@ impl FakeData {
         self.diffs.get(&(self.diff_id(task)?, source))
     }
 
+    /// The review story of a tab.
+    pub(crate) fn story(&self, task: TaskId) -> Option<Rc<StoryView>> {
+        self.stories.get(&self.diff_id(task)?).cloned()
+    }
+
+    /// The checks of the story of a tab.
+    pub(crate) fn story_marks(&self, task: TaskId) -> Rc<[swarm_protocol::StoryMark]> {
+        self.diff_id(task)
+            .and_then(|id| self.story_marks.get(&id))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keeps the story the daemon sent; `None` removes it. The checks `pending` that the
+    /// daemon may not hold yet go on top of its checks. Returns false when nothing
+    /// changed.
+    pub(crate) fn store_story(
+        &mut self,
+        task: swarm_protocol::TaskId,
+        story: Option<StoryView>,
+        pending: &[crate::story_model::PendingMark],
+    ) -> bool {
+        let Some(mut story) = story else {
+            let marks = self.story_marks.remove(&task).is_some();
+
+            return self.stories.remove(&task).is_some() || marks;
+        };
+
+        let mut marks = std::mem::take(&mut story.marks);
+        for mark in pending {
+            mark.apply(&mut marks);
+        }
+        let marks: Rc<[swarm_protocol::StoryMark]> = marks.into();
+
+        let same_story = self
+            .stories
+            .get(&task)
+            .is_some_and(|known| **known == story);
+        let same_marks = self
+            .story_marks
+            .get(&task)
+            .is_some_and(|known| **known == *marks);
+
+        if !same_story {
+            self.stories.insert(task, Rc::new(story));
+        }
+        if !same_marks {
+            self.story_marks.insert(task, marks);
+        }
+
+        !same_story || !same_marks
+    }
+
+    /// Sets or clears the check of a story step. Returns false when the task has no story.
+    pub(crate) fn mark_story(
+        &mut self,
+        task: swarm_protocol::TaskId,
+        mark: &crate::story_model::PendingMark,
+    ) -> bool {
+        if !self.stories.contains_key(&task) {
+            return false;
+        }
+
+        let mut marks = self
+            .story_marks
+            .get(&task)
+            .map(|marks| marks.to_vec())
+            .unwrap_or_default();
+        mark.apply(&mut marks);
+        self.story_marks.insert(task, marks.into());
+
+        true
+    }
+
     /// The review comments of a tab, oldest first.
     pub(crate) fn task_comments(&self, task: TaskId) -> Rc<[ReviewComment]> {
         self.diff_id(task)
@@ -2128,6 +2208,8 @@ impl FakeData {
             self.diffs.retain(|(other, _), _| *other != id);
             self.loaded.forget_task(id);
             self.comments.remove(&id);
+            self.stories.remove(&id);
+            self.story_marks.remove(&id);
             self.drafts.remove(&id);
             self.checks.remove(&id);
             self.pull_requests.remove(&id);

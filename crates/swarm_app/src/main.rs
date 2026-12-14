@@ -37,6 +37,7 @@ mod review_view;
 mod settings;
 mod sidebar;
 mod status_bar;
+mod story_model;
 mod swarm_view;
 mod system_check;
 mod tab_bar;

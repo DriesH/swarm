@@ -173,6 +173,158 @@ impl RovingFocus {
     }
 }
 
+/// Focus handles for rows of items of different lengths. The grid is one Tab stop: only
+/// the active item takes Tab, and the arrow keys move inside it.
+///
+/// Use it like [`RovingFocus`]: keep it in keyed window state, call
+/// [`sync`](Self::sync) on every render, give each item `handle(row, col)` with
+/// `track_focus`, and pass key presses to [`handle_key`](Self::handle_key). Enter is left
+/// to the caller.
+pub struct RovingGrid {
+    handles: Vec<Vec<FocusHandle>>,
+    active: (usize, usize),
+}
+
+impl RovingGrid {
+    pub fn new() -> Self {
+        Self {
+            handles: Vec::new(),
+            active: (0, 0),
+        }
+    }
+
+    /// One row per entry of `row_lens`; keeps existing handles and clamps `active`.
+    pub fn sync(&mut self, row_lens: &[usize], cx: &mut App) {
+        self.handles.truncate(row_lens.len());
+
+        while self.handles.len() < row_lens.len() {
+            self.handles.push(Vec::new());
+        }
+
+        for (row, len) in self.handles.iter_mut().zip(row_lens) {
+            row.truncate(*len);
+
+            while row.len() < *len {
+                row.push(cx.focus_handle());
+            }
+        }
+
+        self.active = self.clamp(self.active.0, self.active.1);
+        self.refresh();
+    }
+
+    /// The item's handle. Only the active item is a Tab stop.
+    ///
+    /// # Panics
+    ///
+    /// When the position is outside the lengths given to [`sync`](Self::sync).
+    pub fn handle(&self, row: usize, col: usize) -> &FocusHandle {
+        &self.handles[row][col]
+    }
+
+    pub fn is_active(&self, row: usize, col: usize) -> bool {
+        self.active == (row, col)
+    }
+
+    pub fn active(&self) -> (usize, usize) {
+        self.active
+    }
+
+    /// Makes the item the Tab stop. A position outside the grid is ignored.
+    pub fn set_active(&mut self, row: usize, col: usize) {
+        if self.handles.get(row).is_some_and(|items| col < items.len()) {
+            self.active = (row, col);
+            self.refresh();
+        }
+    }
+
+    /// Arrows move inside the row (`left`, `right`) or to the previous or next row that has
+    /// items (`up`, `down`), keeping the column when it exists and else taking the last
+    /// item. Home and End go to the first and last item of the row. The ends do not wrap.
+    /// Focuses the new item. Returns whether the key was handled.
+    pub fn handle_key(&mut self, keystroke: &Keystroke, window: &mut Window, cx: &mut App) -> bool {
+        if keystroke.modifiers.modified() {
+            return false;
+        }
+
+        let (row, col) = self.active;
+        let Some(last) = self
+            .handles
+            .get(row)
+            .and_then(|items| items.len().checked_sub(1))
+        else {
+            return false;
+        };
+
+        let target = match keystroke.key.as_str() {
+            "left" => Some((row, col.saturating_sub(1))),
+            "right" => Some((row, (col + 1).min(last))),
+            "home" => Some((row, 0)),
+            "end" => Some((row, last)),
+            "up" => self
+                .row_with_items((0..row).rev())
+                .map(|found| (found, col)),
+            "down" => self
+                .row_with_items(row + 1..self.handles.len())
+                .map(|found| (found, col)),
+            _ => return false,
+        };
+
+        if let Some((target_row, target_col)) = target {
+            let (target_row, target_col) = self.clamp(target_row, target_col);
+            self.set_active(target_row, target_col);
+            self.handles[target_row][target_col].focus(window, cx);
+        }
+
+        true
+    }
+
+    /// Makes a focused item the active one, for focus that arrived by a click.
+    pub fn follow_focus(&mut self, window: &Window) {
+        let focused = self.handles.iter().enumerate().find_map(|(row, items)| {
+            items
+                .iter()
+                .position(|handle| handle.is_focused(window))
+                .map(|col| (row, col))
+        });
+
+        if let Some((row, col)) = focused {
+            self.set_active(row, col);
+        }
+    }
+
+    fn row_with_items(&self, mut rows: impl Iterator<Item = usize>) -> Option<usize> {
+        rows.find(|row| !self.handles[*row].is_empty())
+    }
+
+    fn clamp(&self, row: usize, col: usize) -> (usize, usize) {
+        let row = row.min(self.handles.len().saturating_sub(1));
+        let col = col.min(
+            self.handles
+                .get(row)
+                .map_or(0, |items| items.len().saturating_sub(1)),
+        );
+
+        (row, col)
+    }
+
+    fn refresh(&mut self) {
+        let active = self.active;
+
+        for (row, items) in self.handles.iter_mut().enumerate() {
+            for (col, handle) in items.iter_mut().enumerate() {
+                *handle = handle.clone().tab_stop((row, col) == active);
+            }
+        }
+    }
+}
+
+impl Default for RovingGrid {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use gpui::{Context, Render, TestAppContext, div};
@@ -436,5 +588,216 @@ mod tests {
 
         assert_eq!(followed, Some(2));
         assert_eq!(active(&window, cx), 2);
+    }
+
+    struct GridProbe {
+        grid: RovingGrid,
+        rows: Vec<usize>,
+    }
+
+    impl Render for GridProbe {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            self.grid.sync(&self.rows, cx);
+
+            let grid = &self.grid;
+
+            div().children(self.rows.iter().enumerate().map(|(row, len)| {
+                div().children((0..*len).map(move |col| {
+                    div()
+                        .id(("cell", row * 100 + col))
+                        .size(gpui::px(10.))
+                        .track_focus(grid.handle(row, col))
+                }))
+            }))
+        }
+    }
+
+    fn grid(cx: &mut TestAppContext, rows: &[usize]) -> gpui::WindowHandle<GridProbe> {
+        let rows = rows.to_vec();
+        let window = cx.add_window(move |_, _| GridProbe {
+            grid: RovingGrid::new(),
+            rows,
+        });
+        cx.run_until_parked();
+
+        window
+    }
+
+    fn grid_press(
+        window: &gpui::WindowHandle<GridProbe>,
+        key: &'static str,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let keystroke = Keystroke::parse(key).expect("a key");
+
+        cx.update(|cx| {
+            window
+                .update(cx, |probe, window, cx| {
+                    probe.grid.handle_key(&keystroke, window, cx)
+                })
+                .expect("the window")
+        })
+    }
+
+    fn grid_active(
+        window: &gpui::WindowHandle<GridProbe>,
+        cx: &mut TestAppContext,
+    ) -> (usize, usize) {
+        cx.update(|cx| {
+            window
+                .read(cx)
+                .map(|probe| probe.grid.active())
+                .expect("the window")
+        })
+    }
+
+    fn grid_focused(
+        window: &gpui::WindowHandle<GridProbe>,
+        cx: &mut TestAppContext,
+    ) -> Option<(usize, usize)> {
+        cx.update(|cx| {
+            window
+                .update(cx, |probe, window, _| {
+                    let rows = probe.rows.clone();
+
+                    rows.iter().enumerate().find_map(|(row, len)| {
+                        (0..*len)
+                            .find(|col| probe.grid.handle(row, *col).is_focused(window))
+                            .map(|col| (row, col))
+                    })
+                })
+                .expect("the window")
+        })
+    }
+
+    #[gpui::test]
+    fn the_grid_moves_in_all_four_directions(cx: &mut TestAppContext) {
+        let window = grid(cx, &[3, 3]);
+
+        assert!(grid_press(&window, "right", cx));
+        assert_eq!(grid_active(&window, cx), (0, 1));
+
+        assert!(grid_press(&window, "down", cx));
+        assert_eq!(grid_active(&window, cx), (1, 1));
+
+        assert!(grid_press(&window, "left", cx));
+        assert_eq!(grid_active(&window, cx), (1, 0));
+
+        assert!(grid_press(&window, "up", cx));
+        assert_eq!(grid_active(&window, cx), (0, 0));
+    }
+
+    #[gpui::test]
+    fn the_grid_focuses_the_new_item(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2, 2]);
+
+        grid_press(&window, "down", cx);
+
+        assert_eq!(grid_focused(&window, cx), Some((1, 0)));
+    }
+
+    #[gpui::test]
+    fn moving_to_a_shorter_row_takes_its_last_item(cx: &mut TestAppContext) {
+        let window = grid(cx, &[4, 2]);
+        grid_press(&window, "end", cx);
+
+        grid_press(&window, "down", cx);
+
+        assert_eq!(grid_active(&window, cx), (1, 1));
+    }
+
+    #[gpui::test]
+    fn up_and_down_skip_empty_rows(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2, 0, 0, 2]);
+
+        grid_press(&window, "down", cx);
+        assert_eq!(grid_active(&window, cx), (3, 0));
+
+        grid_press(&window, "up", cx);
+        assert_eq!(grid_active(&window, cx), (0, 0));
+    }
+
+    #[gpui::test]
+    fn the_grid_ends_do_not_wrap(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2, 2]);
+
+        grid_press(&window, "left", cx);
+        grid_press(&window, "up", cx);
+        assert_eq!(grid_active(&window, cx), (0, 0));
+
+        grid_press(&window, "end", cx);
+        grid_press(&window, "down", cx);
+        grid_press(&window, "right", cx);
+        grid_press(&window, "down", cx);
+        assert_eq!(grid_active(&window, cx), (1, 1));
+    }
+
+    #[gpui::test]
+    fn home_and_end_stay_in_the_row(cx: &mut TestAppContext) {
+        let window = grid(cx, &[3, 3]);
+        grid_press(&window, "down", cx);
+
+        grid_press(&window, "end", cx);
+        assert_eq!(grid_active(&window, cx), (1, 2));
+
+        grid_press(&window, "home", cx);
+        assert_eq!(grid_active(&window, cx), (1, 0));
+    }
+
+    #[gpui::test]
+    fn the_grid_leaves_other_keys_alone(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2]);
+
+        assert!(!grid_press(&window, "enter", cx));
+        assert!(!grid_press(&window, "cmd-right", cx));
+    }
+
+    #[gpui::test]
+    fn syncing_a_smaller_grid_keeps_the_active_item_in_range(cx: &mut TestAppContext) {
+        let window = grid(cx, &[4, 4]);
+        grid_press(&window, "down", cx);
+        grid_press(&window, "end", cx);
+
+        cx.update(|cx| {
+            window
+                .update(cx, |probe, _, cx| probe.grid.sync(&[2], cx))
+                .expect("the window");
+        });
+
+        assert_eq!(grid_active(&window, cx), (0, 1));
+    }
+
+    #[gpui::test]
+    fn only_the_active_grid_item_is_a_tab_stop(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2, 2]);
+        grid_press(&window, "down", cx);
+
+        let stops = cx.update(|cx| {
+            window
+                .read(cx)
+                .map(|probe| {
+                    [(0, 0), (0, 1), (1, 0), (1, 1)]
+                        .map(|(row, col)| probe.grid.handle(row, col).tab_stop)
+                })
+                .expect("the window")
+        });
+
+        assert_eq!(stops, [false, false, true, false]);
+    }
+
+    #[gpui::test]
+    fn grid_follow_focus_makes_a_clicked_item_the_active_one(cx: &mut TestAppContext) {
+        let window = grid(cx, &[2, 3]);
+
+        cx.update(|cx| {
+            window
+                .update(cx, |probe, window, cx| {
+                    probe.grid.handle(1, 2).focus(window, cx);
+                    probe.grid.follow_focus(window);
+                })
+                .expect("the window");
+        });
+
+        assert_eq!(grid_active(&window, cx), (1, 2));
     }
 }

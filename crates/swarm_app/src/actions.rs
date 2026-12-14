@@ -59,6 +59,12 @@ actions!(
         PreviousFile,
         /// Marks the selected file viewed, or not viewed.
         ToggleViewed,
+        /// Opens the selected step of a story, or closes it.
+        ToggleStep,
+        /// Shows the previous flow of a story.
+        PreviousFlow,
+        /// Shows the next flow of a story.
+        NextFlow,
         /// Opens the comment box on the line cursor.
         CommentOnLine,
         /// Moves the line cursor up one commentable line.
@@ -101,6 +107,9 @@ pub(crate) const REVIEW_CONTEXT: &str = "Review";
 /// Key context of the diff body, where the line cursor lives.
 pub(crate) const REVIEW_BODY_CONTEXT: &str = "ReviewBody";
 
+/// Key context of the story body, where the step keys live.
+pub(crate) const REVIEW_STORY_CONTEXT: &str = "ReviewStory";
+
 /// Key context of the box for a new comment.
 pub(crate) const COMPOSER_CONTEXT: &str = "CommentComposer";
 
@@ -110,6 +119,7 @@ pub(crate) const REPLY_CONTEXT: &str = "CommentReply";
 /// Plain keys of Review never fire while a text field has focus.
 const REVIEW_KEYS: &str = "Review && !TextInput && !TextArea";
 const BODY_KEYS: &str = "ReviewBody && !TextInput && !TextArea";
+const STORY_KEYS: &str = "ReviewStory && !TextInput && !TextArea";
 
 /// Focuses the agent at `index` in the open task (the orchestrator is 0).
 #[derive(Clone, PartialEq, Action)]
@@ -321,6 +331,7 @@ fn review_shortcuts() -> Vec<Shortcut> {
 
     let review = Some(REVIEW_KEYS);
     let body = Some(BODY_KEYS);
+    let story = Some(STORY_KEYS);
     let tree = Some(FILE_TREE_CONTEXT);
 
     vec![
@@ -335,6 +346,17 @@ fn review_shortcuts() -> Vec<Shortcut> {
             "Mark file viewed",
             KeyBinding::new("v", ToggleViewed, review),
         ),
+        shortcut(
+            Review,
+            "Open or close step",
+            KeyBinding::new("o", ToggleStep, story),
+        ),
+        shortcut(
+            Review,
+            "Previous flow",
+            KeyBinding::new("[", PreviousFlow, story),
+        ),
+        shortcut(Review, "Next flow", KeyBinding::new("]", NextFlow, story)),
         shortcut(
             Review,
             "Comment on line",
