@@ -31,6 +31,7 @@ A file that is not valid TOML at all, for example with a missing quote, does not
 | **Check now** | – | Checks for an update now. The button shows a spinner while Swarm checks or downloads. When an update is ready, it becomes **Update now**, or **Download** if Swarm cannot replace itself. |
 | **Updates** status | – | One line: **Up to date**, **Checking…**, **Downloading 1.2.0…**, **Update ready: 1.2.0**, **Update failed** with the reason, **Swarm 1.2.0 needs macOS 14.0**, **Updates need a signed build** or **Check failed** with the reason. |
 | **Branch prefix** | `swarm/` | Goes in front of the branch name of every new task, so the task `Fix login` gets the branch `swarm/fix-login`. Leave it empty for no prefix. Branches you name yourself in the New task sheet, and branches you continue, do not get it. |
+| **Write review stories** | On | When every worker of a task is done, the orchestrator starts a [story writer](/swarm/docs/how-work-starts/#review-stories) before Swarm says the task is ready for review. Off skips it. |
 | **Open as draft** | On | New pull requests start with **Open as draft** on. |
 | **About** | – | Shows the app version and the credit for the file icons, with links to their repository and licence. |
 
@@ -76,6 +77,8 @@ Swarm adds a prompt to each agent at start. The page lists the prompts, one row 
 | `start.md` | The Start orchestrator. |
 | `plan.md` | The template a new plan starts from. No agent gets it. |
 | `pr.md` | The pull request description the orchestrator writes. |
+| `grill.md` | The grill agent, which turns your idea into a plan. |
+| `story.md` | The story writer, which writes a task's review story. |
 
 Each prompt comes from one of three layers. The last layer that has the file wins:
 
@@ -183,6 +186,9 @@ swarm_view_honeycomb = false
 
 [updates]
 auto_check = true
+
+[review]
+write_stories = true
 
 [pull_requests]
 open_as_draft = true

@@ -129,6 +129,7 @@ fn kind_color(kind: MessageKind, colors: &ThemeColors) -> Hsla {
         | MessageKind::Task
         | MessageKind::Comment
         | MessageKind::PrDraft
+        | MessageKind::Story
         | MessageKind::WritePlan => colors.accent,
         MessageKind::Question => colors.warn,
         MessageKind::Report => colors.ok,
@@ -2487,6 +2488,7 @@ fn kind_tag_colors(kind: MessageKind, colors: &ThemeColors) -> (Hsla, Hsla) {
         | MessageKind::Task
         | MessageKind::Comment
         | MessageKind::PrDraft
+        | MessageKind::Story
         | MessageKind::WritePlan => (colors.accent, colors.accent_bg),
         MessageKind::Question => (colors.warn, colors.warn_bg),
         MessageKind::Report => (colors.ok, colors.ok_bg),

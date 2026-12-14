@@ -65,6 +65,11 @@ pub(crate) enum Command {
     PlanWrite {
         text: String,
     },
+    StoryStart,
+    StoryPost {
+        json: String,
+    },
+    StorySchema,
     /// `agent` is an agent ID or a worker name; `None` is the caller's own tile.
     TileGrow {
         agent: Option<String>,
@@ -203,6 +208,33 @@ impl Command {
                 let result = session.call(Call::PlanWrite { text })?;
 
                 Ok(output(result, "plan draft written".to_owned()))
+            }
+            Self::StoryStart => {
+                let result = session.call(Call::StoryStart)?;
+                let worker: AgentSummary = decode(&result)?;
+                let text = format!(
+                    "started story writer {} (agent {})\nbranch: {}\nworktree: {}",
+                    worker.name,
+                    worker.id.0,
+                    worker.branch,
+                    worker.worktree.display()
+                );
+
+                Ok(output(result, text))
+            }
+            Self::StoryPost { json } => {
+                let result = session.call(Call::StoryPost { json })?;
+                let kept: StoryKept = decode(&result)?;
+                let short: String = kept.commit.chars().take(7).collect();
+
+                Ok(output(result, format!("story posted at {short}")))
+            }
+            Self::StorySchema => {
+                let result = session.call(Call::StorySchema)?;
+                let text = serde_json::to_string_pretty(&result)
+                    .map_err(|error| format!("cannot print the schema: {error}"))?;
+
+                Ok(output(result, text))
             }
             Self::TileGrow { agent } => tile(session, agent, true),
             Self::TileShrink { agent } => tile(session, agent, false),
@@ -517,6 +549,12 @@ pub(crate) fn parse_until(name: &str) -> Result<TaskUntil, String> {
         "done" => Ok(TaskUntil::Done),
         other => Err(format!("unknown state {other:?}: use briefed or done")),
     }
+}
+
+/// What `story post` answers.
+#[derive(serde::Deserialize)]
+struct StoryKept {
+    commit: String,
 }
 
 fn output(json: Value, text: String) -> Output {

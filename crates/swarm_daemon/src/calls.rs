@@ -9,13 +9,14 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 use swarm_core::store::NewMessage;
-use swarm_core::{WorkerCheckout, git, github};
+use swarm_core::{StoryPosted, WorkerCheckout, git, github};
 use swarm_protocol::agent::{
     AgentRequest, AgentSummary, Call, Committed, Merged, Reply, Sent, TaskSummary, TaskUntil,
     TerminalUntil,
 };
+use swarm_protocol::story::story_schema;
 use swarm_protocol::{
     AgentId, AgentInfo, AgentKind, AgentLifecycle, AgentRole, AgentStatus, CreateTask, Event,
     MessageKind, PrDraft, TaskBranch, TaskId, TaskInfo, TerminalId, UsageWindow,
@@ -23,7 +24,7 @@ use swarm_protocol::{
 
 use crate::Services;
 use crate::agent_socket::{MAX_WAITS, Slot, Throttle};
-use crate::agents::{Place, Refused, STOPPED_BY_USER, lock};
+use crate::agents::{Place, Plan, Refused, STOPPED_BY_USER, is_busy, lock};
 use crate::messages::{Claim, check_plan_size, check_size};
 use crate::processes::Spawn;
 use crate::{pull_requests, stats, tasks};
@@ -217,6 +218,9 @@ impl Calls {
             Call::Confirm => self.confirm(caller),
             Call::PrDraft { title, body } => self.pr_draft(caller, &title, &body),
             Call::PlanWrite { text } => self.plan_write(caller, &text),
+            Call::StoryStart => self.story_start(caller),
+            Call::StoryPost { json } => self.story_post(caller, &json),
+            Call::StorySchema => Self::story_schema(caller),
 
             Call::TaskCreate {
                 name,
@@ -379,6 +383,19 @@ impl Calls {
             .plan(kind, AgentRole::Worker)?
             .with_model(model);
 
+        self.start_worker(caller, &task, name, plan, brief, own_worktree.is_some())
+    }
+
+    /// Makes a worker with its brief and starts it, in its own worktree or in the task's.
+    fn start_worker(
+        &self,
+        caller: &AgentInfo,
+        task: &TaskInfo,
+        name: &str,
+        plan: Plan,
+        brief: &str,
+        own_worktree: bool,
+    ) -> Outcome {
         let agents = &self.services.agents;
         let register = |checkout: &WorkerCheckout| {
             agents
@@ -396,14 +413,12 @@ impl Calls {
                 )
                 .map_err(|error| swarm_core::Error::Invalid(format!("{error:#}")))
         };
-        let prepared = if own_worktree.is_some() {
-            self.services
-                .projects
-                .create_worker(&task, name, register)?
+        let prepared = if own_worktree {
+            self.services.projects.create_worker(task, name, register)?
         } else {
             self.services
                 .projects
-                .create_shared_worker(&task, name, register)?
+                .create_shared_worker(task, name, register)?
         };
         let worker = prepared.agent.clone();
 
@@ -414,11 +429,58 @@ impl Calls {
             return Err(failure);
         }
         agents.announce(worker.id);
-        tasks::start_worker(&self.services, prepared, &task, brief.clone());
+        tasks::start_worker(&self.services, prepared, task, brief.to_owned());
 
         let worker = agents.info(worker.id).unwrap_or(worker);
 
         reply_with(summary(&worker))
+    }
+
+    fn story_start(&self, caller: &AgentInfo) -> Outcome {
+        let task = self.orchestrated_task(caller, "start the story writer")?;
+        let agents = &self.services.agents;
+        if agents.is_stopped(caller.id) {
+            return refuse(STOPPED_BY_USER);
+        }
+        if !agents.write_stories() {
+            return refuse("review stories are off (Settings › General)");
+        }
+
+        let (taken, running) = {
+            let store = lock(&self.services.store);
+            let workers: Vec<AgentInfo> = store
+                .list_agents(task.id)?
+                .into_iter()
+                .filter(|agent| agent.role == AgentRole::Worker)
+                .collect();
+
+            let mut running = None;
+            for worker in &workers {
+                let busy = is_busy(worker);
+                let writer = store
+                    .agent(worker.id)?
+                    .is_some_and(|stored| stored.story_writer);
+                if busy && writer {
+                    running = Some(worker.name.clone());
+                }
+            }
+            let taken: Vec<String> = workers.into_iter().map(|worker| worker.name).collect();
+
+            (taken, running)
+        };
+        if let Some(name) = running {
+            return refuse(format!("the story writer {name} is still working"));
+        }
+
+        let (base, head) = self.services.projects.merged_range(task.id)?;
+        let task_brief = lock(&self.services.store).first_brief(task.id, caller.id)?;
+        let brief = story_brief(&task.name, &base, &head, task_brief.as_deref());
+
+        let plan = agents
+            .plan(caller.kind, AgentRole::Worker)?
+            .into_story_writer();
+
+        self.start_worker(caller, &task, &story_name(&taken), plan, &brief, false)
     }
 
     fn send(&self, caller: &AgentInfo, to: AgentId, text: &str) -> Outcome {
@@ -830,6 +892,36 @@ impl Calls {
         Ok(Value::Null)
     }
 
+    fn story_post(&self, caller: &AgentInfo, json: &str) -> Outcome {
+        let task = Self::task_of(caller, "post a story")?;
+        if self.services.agents.is_stopped(caller.id) {
+            return refuse(STOPPED_BY_USER);
+        }
+
+        match self.services.projects.post_story(task, caller.id, json)? {
+            StoryPosted::Kept { commit } => reply_with(json!({ "commit": commit })),
+            StoryPosted::Refused(problems) => refuse(problems.join("\n")),
+        }
+    }
+
+    fn story_schema(caller: &AgentInfo) -> Outcome {
+        Self::task_of(caller, "read the story schema")?;
+
+        reply_with(story_schema())
+    }
+
+    /// The caller's task, for a call that any agent of a task may make.
+    fn task_of(caller: &AgentInfo, action: &str) -> Result<TaskId, Failure> {
+        match caller.task {
+            Some(task)
+                if !matches!(caller.role, AgentRole::StartOrchestrator | AgentRole::Grill) =>
+            {
+                Ok(task)
+            }
+            _ => refuse(format!("only an agent of a task can {action}")),
+        }
+    }
+
     fn rate_limits(&self, caller: &AgentInfo, windows: Vec<UsageWindow>) -> Outcome {
         if caller.kind != AgentKind::ClaudeCode {
             return refuse("only Claude Code agents send rate limits");
@@ -857,6 +949,26 @@ impl Calls {
 
         Ok(Value::Null)
     }
+}
+
+/// The first of `story`, `story-2`, `story-3`, ... that no worker of the task used.
+fn story_name(taken: &[String]) -> String {
+    std::iter::once("story".to_owned())
+        .chain((2..=taken.len() + 2).map(|number| format!("story-{number}")))
+        .find(|name| !taken.contains(name))
+        .unwrap_or_else(|| "story".to_owned())
+}
+
+/// What the story writer is asked: the range to read and the task's own brief.
+fn story_brief(task: &str, base: &str, head: &str, task_brief: Option<&str>) -> String {
+    let mut brief = format!("Write the review story of task {task}.\n\nBase: {base}\nHead: {head}");
+
+    if let Some(task_brief) = task_brief {
+        brief.push_str("\n\nThe task's brief:\n\n");
+        brief.push_str(task_brief);
+    }
+
+    brief
 }
 
 /// The task's orchestrator stopped and no worker still runs. Its `Done` status only
@@ -923,6 +1035,33 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn the_story_writer_takes_the_first_name_no_worker_used() {
+        let taken = |names: &[&str]| {
+            names
+                .iter()
+                .map(|name| (*name).to_owned())
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(story_name(&taken(&["a"])), "story");
+        assert_eq!(story_name(&taken(&["story", "a"])), "story-2");
+        assert_eq!(story_name(&taken(&["story", "story-3"])), "story-2");
+    }
+
+    #[test]
+    fn the_story_brief_leaves_out_the_task_brief_when_there_is_none() {
+        let brief = story_brief("Fix", "aaa", "bbb", None);
+
+        assert_eq!(
+            brief,
+            "Write the review story of task Fix.\n\nBase: aaa\nHead: bbb"
+        );
+        assert!(
+            story_brief("Fix", "aaa", "bbb", Some("Do it")).ends_with("The task's brief:\n\nDo it")
+        );
+    }
 
     fn task_with_orchestrator(status: AgentStatus, lifecycle: AgentLifecycle) -> TaskInfo {
         let orchestrator = AgentInfo {

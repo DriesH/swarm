@@ -56,6 +56,18 @@ The **orchestrator** leads one task. It splits the task, starts **workers** and 
 
 Review sorts the changed files by worktree, then by path. Each file card names the agent of the file's newest commit.
 
+## Review stories
+
+When every worker of a task is done, Swarm asks the orchestrator for a review story before it tells you the task is ready for review. A **story** tells the task's changes as flows. A flow starts at one entry point, such as a request, a command or a user action, and has a step for each part of the code it runs through.
+
+1. The orchestrator starts the **story writer**, a fresh worker that did not write the code. It reads the task's committed changes and its commits.
+2. The story writer posts the story. Swarm checks it against the committed changes and refuses a story that leaves a changed line out. The story writer fixes it and posts again.
+3. When the story writer reports and the orchestrator rests, you get **Ready for review**.
+
+If the story writer ends without a story, you get **Ready for review** anyway. New commits make the story out of date, so the next round asks for a new one.
+
+Turn the story writer off with **Write review stories** in [Settings › General](/swarm/docs/settings/#general).
+
 ## Start work later
 
 The **+** in the tab bar opens a menu:

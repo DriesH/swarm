@@ -18,6 +18,7 @@ const START: &str = include_str!("../prompts/start.md");
 const PLAN: &str = include_str!("../prompts/plan.md");
 const PR: &str = include_str!("../prompts/pr.md");
 const GRILL: &str = include_str!("../prompts/grill.md");
+const STORY: &str = include_str!("../prompts/story.md");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptFile {
@@ -30,17 +31,20 @@ pub enum PromptFile {
     Pr,
     /// Helps the user write the plan of a project.
     Grill,
+    /// The story writer, a worker that writes the review story of a task.
+    Story,
 }
 
 impl PromptFile {
     /// Every prompt, in the order Settings lists them.
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Orchestrator,
         Self::Worker,
         Self::Start,
         Self::Plan,
         Self::Pr,
         Self::Grill,
+        Self::Story,
     ];
 
     pub fn for_role(role: AgentRole) -> Self {
@@ -60,6 +64,7 @@ impl PromptFile {
             Self::Plan => "plan.md",
             Self::Pr => "pr.md",
             Self::Grill => "grill.md",
+            Self::Story => "story.md",
         }
     }
 
@@ -83,6 +88,7 @@ impl PromptFile {
             Self::Plan => PLAN,
             Self::Pr => PR,
             Self::Grill => GRILL,
+            Self::Story => STORY,
         }
     }
 }
@@ -95,6 +101,8 @@ pub struct Harness<'a> {
     pub task: Option<TaskId>,
     pub task_name: &'a str,
     pub role: AgentRole,
+    /// A worker that writes the review story of the task.
+    pub story_writer: bool,
     pub kind: AgentKind,
     pub skip_permissions: bool,
     pub socket: &'a Path,
@@ -116,6 +124,7 @@ const ORCHESTRATOR_COMMANDS: &[&str] = &[
     "`swarm tile grow <worker>`: ask for a large tile for one of your workers; the layout may ignore it, for example when the user minimized the tile",
     "`swarm tile shrink <worker>`: ask for a small tile again",
     "`swarm pr draft --title <title> (--body <text> | --body-file <path|->)`: send the pull request title and description the `pr draft` message asks for (only after the user approved the task)",
+    "`swarm story start`: start the story writer when a `story` message asks for it",
 ];
 
 /// Every role can run process terminals (dev servers, tests) in its worktree.
@@ -135,6 +144,11 @@ const WORKER_COMMANDS: &[&str] = &[
     "`swarm wait [--timeout SECS]`: wait for a message (default 100, at most 600)",
     "`swarm tile grow`: ask for a large tile for yourself; the layout may ignore it, for example when the user minimized the tile",
     "`swarm tile shrink`: ask for a small tile again",
+];
+
+const STORY_COMMANDS: &[&str] = &[
+    "`swarm story schema`: print the JSON Schema of a story",
+    "`swarm story post <file|->`: check the story against the task's changes and keep it; it lists every problem until the story passes",
 ];
 
 const START_COMMANDS: &[&str] = &[
@@ -158,8 +172,17 @@ const WAIT_NOTE: &str = "The waiting commands (`swarm wait`, `swarm task wait`, 
 
 impl Harness<'_> {
     fn block(&self) -> String {
+        let story_commands: Vec<&str> = WORKER_COMMANDS
+            .iter()
+            .filter(|command| {
+                command.starts_with("`swarm ask ") || command.starts_with("`swarm report ")
+            })
+            .chain(STORY_COMMANDS)
+            .copied()
+            .collect();
         let (role, commands) = match self.role {
             AgentRole::Orchestrator => ("orchestrator", ORCHESTRATOR_COMMANDS),
+            AgentRole::Worker if self.story_writer => ("story writer", story_commands.as_slice()),
             AgentRole::Worker => ("worker", WORKER_COMMANDS),
             AgentRole::StartOrchestrator => ("start orchestrator", START_COMMANDS),
             AgentRole::Grill => ("grill agent", GRILL_COMMANDS),
@@ -388,6 +411,7 @@ mod tests {
 
     fn harness(socket: &Path) -> Harness<'_> {
         Harness {
+            story_writer: false,
             agent: AgentId(7),
             task: Some(TaskId(3)),
             task_name: "Fix it",
@@ -740,6 +764,7 @@ mod tests {
             "worker stopped",
             "comment",
             "pr draft",
+            "story",
         ] {
             assert!(ORCHESTRATOR.contains(&format!("`{kind}`")), "{kind}");
         }
@@ -869,7 +894,15 @@ mod tests {
         let names: Vec<_> = prompts.iter().map(|prompt| prompt.name.as_str()).collect();
         assert_eq!(
             names,
-            ["orchestrator", "worker", "start", "plan", "pr", "grill"]
+            [
+                "orchestrator",
+                "worker",
+                "start",
+                "plan",
+                "pr",
+                "grill",
+                "story"
+            ]
         );
         for file in PromptFile::ALL {
             assert_eq!(format!("{}.md", file.name()), file.file_name());
@@ -891,6 +924,32 @@ mod tests {
 
         assert!(block(AgentRole::Grill).contains("swarm plan write"));
         assert!(!block(AgentRole::StartOrchestrator).contains("swarm plan write"));
+    }
+
+    #[test]
+    fn the_block_of_a_story_writer_says_story_writer_and_lists_story_post() {
+        let socket = Path::new("/s");
+        let writer = Harness {
+            role: AgentRole::Worker,
+            story_writer: true,
+            ..harness(socket)
+        }
+        .block();
+        let worker = Harness {
+            role: AgentRole::Worker,
+            ..harness(socket)
+        }
+        .block();
+
+        assert!(writer.contains("- Role: story writer"));
+        assert!(writer.contains("- `swarm story post <file|->`"));
+        assert!(writer.contains("- `swarm report <text>`"));
+        assert!(writer.contains("- `swarm ask <text>`"));
+        assert!(!writer.contains("swarm commit"));
+        assert!(!writer.contains("swarm tile"));
+        assert!(writer.contains("- `swarm terminal spawn "));
+        assert!(worker.contains("- Role: worker"));
+        assert!(!worker.contains("swarm story post"));
     }
 
     #[test]

@@ -741,6 +741,7 @@ fn register_worker(
     checkout: &WorkerCheckout,
 ) -> Result<AgentInfo, Error> {
     store.lock().expect("lock").add_agent(&NewAgent {
+        story_writer: false,
         project: checkout.project,
         task: Some(checkout.task),
         role: AgentRole::Worker,
@@ -1431,6 +1432,7 @@ fn a_worker_without_a_base_commit_is_measured_from_the_task_branch() {
         .lock()
         .expect("lock")
         .add_agent(&NewAgent {
+            story_writer: false,
             project: task.project,
             task: Some(task.id),
             role: AgentRole::Worker,

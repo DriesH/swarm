@@ -2230,6 +2230,7 @@ mod tests {
                 "Switch Check for updates automatically",
                 "Button Check now",
                 "TextInput Branch prefix",
+                "Switch Write review stories",
                 "Switch Open as draft",
                 "Link Repository, vscode-icons on GitHub",
                 "Link License, CC BY-SA 4.0",

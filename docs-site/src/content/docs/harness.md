@@ -27,8 +27,8 @@ Swarm checks the caller's role on every call. A call from the wrong role fails w
 
 | Role | Commands |
 |---|---|
-| **Orchestrator** (leads one task) | `spawn`, `send`, `agents`, `merge`, `stop`, `notify`, `confirm`, `task rename`, `pr draft`, `tile grow` and `tile shrink` for its workers, `commit`, `read`, `wait`, `terminal` |
-| **Worker** | `ask`, `report`, `tile grow` and `tile shrink` for itself, `commit`, `read`, `wait`, `terminal` |
+| **Orchestrator** (leads one task) | `spawn`, `send`, `agents`, `merge`, `stop`, `notify`, `confirm`, `task rename`, `pr draft`, `story start`, `story schema`, `story post`, `tile grow` and `tile shrink` for its workers, `commit`, `read`, `wait`, `terminal` |
+| **Worker** | `ask`, `report`, `story schema`, `story post`, `tile grow` and `tile shrink` for itself, `commit`, `read`, `wait`, `terminal` |
 | **Start orchestrator** (splits your plan into tasks, then exits) | `task create`, `task list`, `task wait`, `read`, `wait`, `terminal` |
 | **Grill agent** (asks you about an idea and writes the plan, then exits) | `plan write`, `read`, `wait`, `terminal` |
 
@@ -107,6 +107,29 @@ The layout decides. It ignores the request for a tile the user minimized. No age
 |---|---|---|---|
 | `swarm plan write <file\|->` | Grill agent | a file, or `-` to read stdin | Replaces the plan draft of the project with the text. The user sees it at once in the plan editor. At most 64 KiB. Refused for empty text, and after the user stopped the agent. |
 
+## Stories
+
+A story tells a task's changes as flows, for [Review](/swarm/docs/how-work-starts/#review-stories). The **story writer** writes it: a worker that `story start` starts, with `story.md` as its role text instead of `worker.md`. Its harness block calls it a story writer and lists `ask`, `report`, `story schema` and `story post`.
+
+| Command | Who | Arguments and flags | What it does |
+|---|---|---|---|
+| `swarm story start` | Orchestrator | – | Starts the story writer. Swarm names it `story`, then `story-2` and so on, and writes its brief: the base and head commits and the task's brief. Refused when **Write review stories** is off, and while a story writer of the task is still working. |
+| `swarm story schema` | Orchestrator, worker | – | Prints the JSON Schema of a story. |
+| `swarm story post <file\|->` | Orchestrator, worker | a file, or `-` to read stdin | Checks the story against the task's committed changes at the HEAD of the task worktree, and keeps it. A new story replaces the old one. When the check fails, it prints one line per problem, such as `uncovered: src/api.rs 41-46`, and exits non-zero. At most 1 MiB. |
+
+The check refuses a story when:
+
+- the task has no committed changes;
+- it has more than 8 lanes, 30 flows or 50 steps in a flow;
+- two lanes, flows, steps or findings share an id (step ids count across the whole story);
+- a flow has no steps, a step has no code, a step names a lane that does not exist, or a finding names a step that does not exist;
+- a path is empty, starts with `/` or has a `.` or `..` part, or a line range starts at 0 or ends before it starts;
+- a path or line range does not exist in the file at HEAD, for code and for tests;
+- an entry in `other` names a file that did not change;
+- a changed line is not covered.
+
+A line range in a step covers the added lines in it. A ref without `lines` in a step, or an entry in `other`, covers its whole file. A deleted line is covered by the new line just after it, or by the line before it at the end of the file. A deleted, binary or mode-only file, a submodule, and a file emptied to 0 lines need a ref without `lines` or an entry in `other`. The code of a finding covers nothing.
+
 ## Terminals
 
 Process terminals run a command an agent started, such as a dev server or a test run.
@@ -156,6 +179,9 @@ The `swarm` MCP server lists only the tools your role may call. A tool has the n
 | `task_create` | Start orchestrator | `brief`\*, `name`, `from`, `kind` |
 | `task_list` | Start orchestrator | – |
 | `task_wait` | Start orchestrator | `ids`\* (list of integers), `until`\* (`briefed` or `done`), `timeout_secs` |
+| `story_start` | Orchestrator | – |
+| `story_schema` | Orchestrator, worker | – |
+| `story_post` | Orchestrator, worker | `json`\* (the story as JSON text) |
 | `plan_write` | Grill agent | `text`\* |
 | `agent_exit` | Start orchestrator, grill agent | – |
 | `read` | Everyone | – |
@@ -187,5 +213,6 @@ Swarm sends these messages itself. They arrive like any other message, through `
 | `worker stopped` | The orchestrator | A worker failed to start, or its process ended. |
 | `comment` | The orchestrator | You left [review comments](/swarm/docs/review/). The orchestrator passes each one to the worker that owns the file. |
 | `pr draft` | The orchestrator | You asked for a [pull request](/swarm/docs/pull-requests/). It answers with `swarm pr draft`. |
+| `story` | The orchestrator | Every worker is done and the task has no current story. It answers with `swarm story start`. Swarm holds **Ready for review** until the story writer is done. |
 | `write plan` | The grill agent | You clicked **Write plan**. It writes the plan with `swarm plan write`, then runs `swarm exit`. |
 | `approval reset` | The orchestrator | The task changed after you [approved](/swarm/docs/review/#approve) it. The approval and the draft are gone. |

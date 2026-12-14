@@ -12,6 +12,7 @@ pub mod github;
 mod process;
 pub mod prompts;
 pub mod store;
+pub mod story;
 pub use swarm_protocol::creatures;
 pub mod system_check;
 pub mod task;
@@ -35,7 +36,16 @@ use swarm_term::ExitStatus;
 
 use crate::config::{ChecksConfig, LoadedConfig, ProjectConfig};
 use crate::github::Github;
-use crate::store::{NewTask, Store, StoredProject};
+use crate::store::{NewStory, NewTask, Store, StoredProject, StoredStory};
+
+/// What [`Projects::post_story`] did with a story.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StoryPosted {
+    /// The story passed and is kept, checked at `commit`.
+    Kept { commit: String },
+    /// One line per problem. Nothing is kept.
+    Refused(Vec<String>),
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -1312,6 +1322,65 @@ impl Projects {
     /// Replaces the marks of the task.
     pub fn set_review_marks(&self, id: TaskId, marks: &[ReviewMark]) -> Result<(), Error> {
         lock(&self.store).set_review_marks(id, marks)
+    }
+
+    /// Checks a story against the Merged diff at the task's HEAD and keeps it when it passes.
+    pub fn post_story(
+        &self,
+        task: TaskId,
+        agent: AgentId,
+        json: &str,
+    ) -> Result<StoryPosted, Error> {
+        let story = match story::parse(json) {
+            Ok(story) => story,
+            Err(problem) => return Ok(StoryPosted::Refused(vec![problem])),
+        };
+
+        let (base, head) = self.merged_range(task)?;
+        let worktree = self.task(task)?.worktree;
+
+        let changes = git::changed_files(&worktree, &base, &head)?;
+        if changes.is_empty() {
+            return Ok(StoryPosted::Refused(vec![
+                "no changes: the Merged diff is empty".to_owned(),
+            ]));
+        }
+
+        let problems = story::check(&story, &changes, &mut |path| {
+            git::blob_shape(&worktree, &head, path)
+        })?;
+        if !problems.is_empty() {
+            return Ok(StoryPosted::Refused(problems));
+        }
+
+        let fingerprint = self
+            .diff_at(task, ReviewSource::Merged, Some(&head))?
+            .fingerprint;
+        lock(&self.store).set_story(&NewStory {
+            task,
+            commit: &head,
+            fingerprint,
+            json,
+            agent,
+        })?;
+
+        Ok(StoryPosted::Kept { commit: head })
+    }
+
+    /// The base and the head commit of the Merged changes of the task.
+    pub fn merged_range(&self, task: TaskId) -> Result<(String, String), Error> {
+        let plan = self.plan_diff(task, ReviewSource::Merged, None)?;
+        let section = plan
+            .sections
+            .first()
+            .ok_or_else(|| Error::Invalid("the task has no worktree to read".to_owned()))?;
+
+        Ok((section.base.clone(), plan.head))
+    }
+
+    /// The story of the task, as it was posted.
+    pub fn story(&self, task: TaskId) -> Result<Option<StoredStory>, Error> {
+        lock(&self.store).story(task)
     }
 
     /// The task, when the user approved the Merged changes as they are now.

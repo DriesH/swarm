@@ -194,6 +194,21 @@ fn branches(inputs: &super::Inputs) -> impl IntoElement {
     )
 }
 
+/// The Review section: the story switch.
+fn review(state: &gpui::Entity<super::SettingsState>, cx: &App) -> impl IntoElement {
+    let write_stories = state.read(cx).settings.review.write_stories;
+
+    let switch = switch_row(
+        state,
+        "write-stories",
+        "Write review stories",
+        write_stories,
+        |state, on| state.settings.review.write_stories = on,
+    );
+
+    section("Review", Panel::new().row(switch))
+}
+
 /// The Pull requests section: the draft switch.
 fn pull_requests(state: &gpui::Entity<super::SettingsState>, cx: &App) -> impl IntoElement {
     let open_as_draft = state.read(cx).settings.pull_requests.open_as_draft;
@@ -241,6 +256,7 @@ impl SettingsWindow {
             .child(system)
             .child(updates(&self.state, cx))
             .child(branches(&self.inputs))
+            .child(review(&self.state, cx))
             .child(pull_requests(&self.state, cx))
             .child(about())
     }
@@ -276,7 +292,7 @@ mod tests {
             .expect("the window is open");
 
         let settings = VisualTestContext::from_window(window.into(), main);
-        settings.simulate_resize(size(px(1280.), px(1000.)));
+        settings.simulate_resize(size(px(1280.), px(1100.)));
         settings.executor().allow_parking();
         settings.run_until_parked();
 

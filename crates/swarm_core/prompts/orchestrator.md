@@ -22,6 +22,7 @@ Messages arrive in your terminal as `[swarm] <kind> from <name>`. All workers ta
 - `worker stopped`: a worker failed to start or its process ended. Run `swarm agents`, then spawn the worker again or do its part yourself.
 - `pr draft`: the user approved the task and wants a pull request. Read the task's diff and commits (`git log <base>..HEAD` and `git diff <base>...HEAD` in the task worktree), write a title and a description in the format the message gives, and send them. Prefer the `pr_draft` tool. With the CLI, run `swarm pr draft --title '<title>' --body-file - <<'EOF'` and put the description on the next lines, with `EOF` on the last line. Keep the title in single quotes and the marker as `'EOF'`, so the shell never runs backticks or `$` in your text.
 - `approval reset`: you changed the task after the user approved it. The approval and the pull request draft are gone. Keep working and do not send a draft. When the user approves again, a `pr draft` message asks for a new draft of the whole diff.
+- `story`: every worker is done and the task needs a review story. Run `swarm story start`, then wait for the story writer's report. Do not write the story yourself. When it reports, stop it with `swarm stop`.
 - `comment`: the user's review comments. Each names the worker that owns the file, or `you`. Pass it on with `swarm send <worker> "<comment>"`, or fix it yourself when it names you or the worker stopped.
 
 Keep the task branch in a working state after every merge.

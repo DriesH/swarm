@@ -117,6 +117,7 @@ fn add_agent(store: &Mutex<Store>, task: &TaskInfo, role: AgentRole, name: &str)
         .lock()
         .expect("lock")
         .add_agent(&NewAgent {
+            story_writer: false,
             project: task.project,
             task: Some(task.id),
             role,
@@ -153,6 +154,7 @@ impl Setup {
     fn worker(&self, name: &str, own_worktree: bool) -> AgentInfo {
         let register = |checkout: &WorkerCheckout| {
             self.store.lock().expect("lock").add_agent(&NewAgent {
+                story_writer: false,
                 project: checkout.project,
                 task: Some(checkout.task),
                 role: AgentRole::Worker,

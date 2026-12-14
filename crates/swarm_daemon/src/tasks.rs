@@ -139,6 +139,12 @@ pub(crate) fn create(
         None => None,
     };
 
+    if let (Some(orchestrator), None, Some(text)) =
+        (agent, created_by, request.first_message.as_deref())
+    {
+        record_brief(services, &task, orchestrator, text);
+    }
+
     let setup = match setup {
         None => Setup::None,
         Some(script) => match start_setup(
@@ -675,6 +681,23 @@ fn record_plan(services: &Services, project: ProjectId, agent: AgentId, plan: &s
     });
     if let Err(error) = posted {
         log::error!("cannot store the plan of project {}: {error:#}", project.0);
+    }
+}
+
+/// Keeps the first message as the brief of a task's orchestrator, for a task the user
+/// made. A failure is logged: the agent gets the message anyway.
+fn record_brief(services: &Services, task: &TaskInfo, agent: AgentId, text: &str) {
+    let posted = services.messages.post(&NewMessage {
+        project: task.project,
+        task: Some(task.id),
+        from: None,
+        to: agent,
+        kind: MessageKind::Brief,
+        text,
+        delivered: true,
+    });
+    if let Err(error) = posted {
+        log::error!("cannot store the brief of task {}: {error:#}", task.id.0);
     }
 }
 

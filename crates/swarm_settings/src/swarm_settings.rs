@@ -23,6 +23,7 @@ pub struct Settings {
     pub notifications: NotificationSettings,
     pub appearance: AppearanceSettings,
     pub updates: UpdateSettings,
+    pub review: ReviewSettings,
     pub pull_requests: PullRequestSettings,
     pub tasks: TaskSettings,
 }
@@ -56,6 +57,7 @@ impl Settings {
             notifications: NotificationSettings::read(root.child("notifications")),
             appearance: AppearanceSettings::read(root.child("appearance")),
             updates: UpdateSettings::read(root.child("updates")),
+            review: ReviewSettings::read(root.child("review")),
             pull_requests: PullRequestSettings::read(root.child("pull_requests")),
             tasks: TaskSettings::read(root.child("tasks")),
         }
@@ -166,6 +168,31 @@ impl UpdateSettings {
 
         Self {
             auto_check: section.take("auto_check", defaults.auto_check, BOOL),
+        }
+    }
+}
+
+/// How the review of a task starts.
+#[derive(Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReviewSettings {
+    /// A task that is ready for review gets a review story from a story writer.
+    pub write_stories: bool,
+}
+
+impl Default for ReviewSettings {
+    fn default() -> Self {
+        Self {
+            write_stories: true,
+        }
+    }
+}
+
+impl ReviewSettings {
+    fn read(mut section: Section<'_>) -> Self {
+        let defaults = Self::default();
+
+        Self {
+            write_stories: section.take("write_stories", defaults.write_stories, BOOL),
         }
     }
 }
@@ -811,6 +838,11 @@ pub fn save(path: &Path, settings: &Settings) -> Result<(), SettingsError> {
         Value::from(settings.updates.auto_check),
     );
     set_value(
+        table_mut(document.as_table_mut(), "review"),
+        "write_stories",
+        Value::from(settings.review.write_stories),
+    );
+    set_value(
         table_mut(document.as_table_mut(), "pull_requests"),
         "open_as_draft",
         Value::from(settings.pull_requests.open_as_draft),
@@ -1158,6 +1190,27 @@ mod tests {
 
         assert!(text.contains("auto_check = false"), "{text}");
         assert_eq!(loaded.updates, settings.updates);
+    }
+
+    #[test]
+    fn stories_are_written_when_the_file_has_no_such_key() {
+        let settings: Settings = toml::from_str("[updates]\nauto_check = false\n").unwrap();
+
+        assert!(settings.review.write_stories);
+    }
+
+    #[test]
+    fn write_stories_round_trips_through_a_file() {
+        let folder = temp_folder("review");
+        let path = folder.join("settings.toml");
+        let mut settings = Settings::default();
+        settings.review.write_stories = false;
+
+        save(&path, &settings).unwrap();
+        let loaded = load(&path).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+
+        assert_eq!(loaded.review, settings.review);
     }
 
     #[test]
