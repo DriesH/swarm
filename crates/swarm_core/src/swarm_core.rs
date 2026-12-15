@@ -26,12 +26,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use swarm_protocol::story::Story;
+use swarm_protocol::story::{CodeRef, Story};
 use swarm_protocol::{
     AgentChange, AgentId, AgentInfo, AgentLifecycle, AgentRole, BranchSource, CloseCheck,
     CloseStep, CreateTask, DIFF_FILES, DiffStat, ExistingBranch, FileChange, FileDiff, FileTexts,
-    GithubStatus, PrLink, ProjectConfigFields, ProjectId, ProjectInfo, ReviewMark, ReviewSource,
-    StoryStepCode, StoryView, TaskBranch, TaskBranchList, TaskDiff, TaskId, TaskInfo, TerminalId,
+    FindingCode, GithubStatus, PrLink, ProjectConfigFields, ProjectId, ProjectInfo, ReviewMark,
+    ReviewSource, StoryStepCode, StoryView, TaskBranch, TaskBranchList, TaskDiff, TaskId, TaskInfo,
+    TerminalId,
 };
 use swarm_term::ExitStatus;
 
@@ -1379,8 +1380,9 @@ impl Projects {
         Ok((section.base.clone(), plan.head))
     }
 
-    /// The story of the task with the code of each step at the story's commit. `None`
-    /// without a story.
+    /// The story of the task with the code of each step at the Merged head. Ranges move
+    /// with the lines they point at; a step with a changed line is stale. `None` without
+    /// a story.
     pub fn story_view(&self, task: TaskId) -> Result<Option<StoryView>, Error> {
         let stored = lock(&self.store).story(task)?;
         let Some(stored) = stored else {
@@ -1391,27 +1393,35 @@ impl Projects {
             .map_err(|error| Error::Invalid(format!("the stored story is invalid: {error}")))?;
 
         let info = self.task(task)?;
-        let base = git::merge_base_at(&info.worktree, &stored.commit, &info.base)?;
+        let (base, head) = self.merged_range(task)?;
 
+        let mut remap = story::Mapper::new(&info.worktree, &stored.commit, &head);
+        let mut covers = story::Covers::default();
         let mut files: HashMap<String, story::StoryFile> = HashMap::new();
         let mut steps = Vec::new();
         for step in parsed.flows.iter().flat_map(|flow| &flow.steps) {
             let mut digest = git::Fingerprint::default();
-            let mut changed = false;
+            let (mut changed, mut stale) = (false, false);
             let mut blocks = Vec::new();
 
             for code in &step.code {
                 if !files.contains_key(&code.path) {
-                    let file =
-                        story::StoryFile::read(&info.worktree, &base, &stored.commit, &code.path)?;
+                    let file = story::StoryFile::read(&info.worktree, &base, &head, &code.path)?;
                     files.insert(code.path.clone(), file);
                 }
                 let Some(file) = files.get(&code.path) else {
                     continue;
                 };
 
+                let mapped = remap.map(&code.path, code.lines, file.line_count())?;
+                stale |= mapped.stale;
+                match mapped.lines {
+                    Some([first, last]) => covers.add_range(&code.path, first, last),
+                    None => covers.add_whole(&code.path),
+                }
+
                 let (block, block_changed) =
-                    story::story_block(&code.path, code.lines, file, &mut digest);
+                    story::story_block(&code.path, mapped.lines, file, &mut digest);
                 changed |= block_changed;
                 blocks.push(block);
             }
@@ -1420,9 +1430,47 @@ impl Projects {
                 id: step.id.clone(),
                 digest: digest.finish(),
                 changed,
+                stale,
                 blocks,
             });
         }
+
+        let mut findings = Vec::new();
+        for finding in &parsed.findings {
+            let mut code = Vec::new();
+
+            for found in &finding.code {
+                if !files.contains_key(&found.path) {
+                    let file = story::StoryFile::read(&info.worktree, &base, &head, &found.path)?;
+                    files.insert(found.path.clone(), file);
+                }
+                let length = files
+                    .get(&found.path)
+                    .and_then(story::StoryFile::line_count);
+                let mapped = remap.map(&found.path, found.lines, length)?;
+
+                code.push(CodeRef {
+                    path: found.path.clone(),
+                    lines: mapped.lines,
+                });
+            }
+
+            findings.push(FindingCode {
+                id: finding.id.clone(),
+                code,
+            });
+        }
+
+        let not_in_story = if head == stored.commit {
+            Vec::new()
+        } else {
+            for other in &parsed.other {
+                covers.add_whole(&other.path);
+            }
+            let changes = git::changed_files(&info.worktree, &base, &head)?;
+
+            story::not_in_story(covers.uncovered(&changes))
+        };
 
         let marks = lock(&self.store).story_marks(task)?;
         let dismissed = lock(&self.store).dismissed_findings(task)?;
@@ -1430,13 +1478,71 @@ impl Projects {
         Ok(Some(StoryView {
             task,
             commit: stored.commit,
+            head,
             fingerprint: stored.fingerprint,
             json: stored.json,
             posted_at: stored.posted_at,
             steps,
+            not_in_story,
+            findings,
             marks,
             dismissed,
         }))
+    }
+
+    /// When the Merged head moved but no step of the story is out of date and nothing is
+    /// not in the story, keeps the story with its ranges moved to the head as the
+    /// current one. Marks stay valid: ids and code are the same. False when the story
+    /// needs a writer, or is gone or replaced meanwhile.
+    pub fn keep_story_current(&self, task: TaskId) -> Result<bool, Error> {
+        let Some(view) = self.story_view(task)? else {
+            return Ok(false);
+        };
+        if view.steps.iter().any(|step| step.stale) || !view.not_in_story.is_empty() {
+            return Ok(false);
+        }
+
+        let mut story: Story = serde_json::from_str(&view.json)
+            .map_err(|error| Error::Invalid(format!("the stored story is invalid: {error}")))?;
+        let (base, head) = self.merged_range(task)?;
+        let worktree = self.task(task)?.worktree;
+
+        let mut remap = story::Mapper::new(&worktree, &view.commit, &head);
+        let steps = story.flows.iter_mut().flat_map(|flow| &mut flow.steps);
+        for (step, found) in steps.zip(&view.steps) {
+            for (code, block) in step.code.iter_mut().zip(&found.blocks) {
+                code.lines = block.lines.map(|(first, last)| [first, last]);
+            }
+            for test in &mut step.tests {
+                let length =
+                    git::blob_shape(&worktree, &head, &test.path)?.map(|shape| shape.lines);
+                let mapped = remap.map(&test.path, Some([test.line, test.line]), length)?;
+
+                test.line = mapped.lines.map_or(test.line, |[first, _]| first);
+            }
+        }
+        for (finding, found) in story.findings.iter_mut().zip(&view.findings) {
+            finding.code.clone_from(&found.code);
+        }
+
+        let json = serde_json::to_string(&story)
+            .map_err(|error| Error::Invalid(format!("cannot write the story: {error}")))?;
+        let changes = git::changed_files(&worktree, &base, &head)?;
+        let kept = story::parse(&json).is_ok_and(|story| {
+            story::check(&story, &changes, &mut |path| {
+                git::blob_shape(&worktree, &head, path)
+            })
+            .is_ok_and(|problems| problems.is_empty())
+        });
+        if !kept {
+            return Ok(false);
+        }
+
+        let fingerprint = self
+            .diff_at(task, ReviewSource::Merged, Some(&head))?
+            .fingerprint;
+
+        lock(&self.store).move_story(task, (&view.commit, &view.json), &head, fingerprint, &json)
     }
 
     /// Marks a finding of the task's story as not an issue, or clears the mark.

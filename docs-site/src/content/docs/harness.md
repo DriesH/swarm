@@ -109,13 +109,14 @@ The layout decides. It ignores the request for a tile the user minimized. No age
 
 ## Stories
 
-A story tells a task's changes as flows, for [Review](/swarm/docs/how-work-starts/#review-stories). The **story writer** writes it: a worker that `story start` starts, with `story.md` as its role text instead of `worker.md`. Its harness block calls it a story writer and lists `ask`, `report`, `story schema` and `story post`.
+A story tells a task's changes as flows, for [Review](/swarm/docs/how-work-starts/#review-stories). The **story writer** writes it: a worker that `story start` starts, with `story.md` as its role text instead of `worker.md`. Its harness block calls it a story writer and lists `ask`, `report`, `story schema`, `story post` and `story get`.
 
 | Command | Who | Arguments and flags | What it does |
 |---|---|---|---|
 | `swarm story start` | Orchestrator | – | Starts the story writer. Swarm names it `story`, then `story-2` and so on, and writes its brief: the base and head commits and the task's brief. Refused when **Write review stories** is off, and while a story writer of the task is still working. |
 | `swarm story schema` | Orchestrator, worker | – | Prints the JSON Schema of a story. |
 | `swarm story post <file\|->` | Orchestrator, worker | a file, or `-` to read stdin | Checks the story against the task's committed changes at the HEAD of the task worktree, and keeps it. A new story replaces the old one. When the check fails, it prints one line per problem, such as `uncovered: src/api.rs 41-46`, and exits non-zero. At most 1 MiB. |
+| `swarm story get` | Story writer | – | Prints the stored story as JSON, then the line `Out of date: …` with the ids of the steps that are out of date, and the line `Not in story: …` with the changed lines that no step covers. Refused for other agents. |
 
 The check refuses a story when:
 
@@ -127,6 +128,16 @@ The check refuses a story when:
 - a path or line range does not exist in the file at HEAD, for code and for tests;
 - an entry in `other` names a file that did not change;
 - a changed line is not covered.
+
+### Refreshing a story
+
+A story belongs to one commit. When the task changes, Swarm moves each line range to the new HEAD. A step whose lines changed is **out of date**. Changed lines that no step or `other` entry covers are **not in the story**.
+
+When no step is out of date and every changed line is covered, Swarm moves the story to the new commit itself. No story writer starts.
+
+The next **Ready for review** then sends the orchestrator a `story` message that says the story is out of date. The orchestrator starts a story writer with `swarm story start`. When the task has a story, the writer's brief says to refresh it. The writer runs `swarm story get`, keeps the steps that are not out of date with their ids, rewrites the others, covers the missing lines and posts the full story. The **Refresh story** button in Review sends the same message at once.
+
+**Ready for review** waits at most 20 minutes for a story. After that it goes out without one.
 
 A line range in a step covers the added lines in it. A ref without `lines` in a step, or an entry in `other`, covers its whole file. A deleted line is covered by the new line just after it, or by the line before it at the end of the file. A deleted, binary or mode-only file, a submodule, and a file emptied to 0 lines need a ref without `lines` or an entry in `other`. The code of a finding covers nothing.
 
@@ -182,6 +193,7 @@ The `swarm` MCP server lists only the tools your role may call. A tool has the n
 | `story_start` | Orchestrator | – |
 | `story_schema` | Orchestrator, worker | – |
 | `story_post` | Orchestrator, worker | `json`\* (the story as JSON text) |
+| `story_get` | Story writer | – |
 | `plan_write` | Grill agent | `text`\* |
 | `agent_exit` | Start orchestrator, grill agent | – |
 | `read` | Everyone | – |
@@ -213,6 +225,6 @@ Swarm sends these messages itself. They arrive like any other message, through `
 | `worker stopped` | The orchestrator | A worker failed to start, or its process ended. |
 | `comment` | The orchestrator | You left [review comments](/swarm/docs/review/). The orchestrator passes each one to the worker that owns the file. |
 | `pr draft` | The orchestrator | You asked for a [pull request](/swarm/docs/pull-requests/). It answers with `swarm pr draft`. |
-| `story` | The orchestrator | Every worker is done and the task has no current story. It answers with `swarm story start`. Swarm holds **Ready for review** until the story writer is done. |
+| `story` | The orchestrator | Every worker is done and the task has no current story. It answers with `swarm story start`. The message says so when the story is out of date. Swarm holds **Ready for review** until the story writer is done, for at most 20 minutes. |
 | `write plan` | The grill agent | You clicked **Write plan**. It writes the plan with `swarm plan write`, then runs `swarm exit`. |
 | `approval reset` | The orchestrator | The task changed after you [approved](/swarm/docs/review/#approve) it. The approval and the draft are gone. |

@@ -149,6 +149,7 @@ const WORKER_COMMANDS: &[&str] = &[
 const STORY_COMMANDS: &[&str] = &[
     "`swarm story schema`: print the JSON Schema of a story",
     "`swarm story post <file|->`: check the story against the task's changes and keep it; it lists every problem until the story passes",
+    "`swarm story get`: print the stored story, its out-of-date steps and the changed lines that are not in it; use it to refresh a story",
 ];
 
 const START_COMMANDS: &[&str] = &[
@@ -771,6 +772,18 @@ mod tests {
     }
 
     #[test]
+    fn the_orchestrator_starts_the_story_writer_for_an_out_of_date_story_too() {
+        assert!(ORCHESTRATOR.contains("may say the story is out of date: do the same"));
+    }
+
+    #[test]
+    fn the_story_writer_prompt_tells_how_to_refresh() {
+        assert!(STORY.contains("`swarm story get`"));
+        assert!(STORY.contains("Keep every step that is not out of date as it is, with its id"));
+        assert!(STORY.contains("cover the lines not in the story"));
+    }
+
+    #[test]
     fn the_orchestrator_knows_comments_can_be_on_a_step_or_the_story() {
         assert!(ORCHESTRATOR.contains("on a step or the story"));
         assert!(ORCHESTRATOR.contains("names the workers that own the code"));
@@ -949,6 +962,7 @@ mod tests {
 
         assert!(writer.contains("- Role: story writer"));
         assert!(writer.contains("- `swarm story post <file|->`"));
+        assert!(writer.contains("- `swarm story get`"));
         assert!(writer.contains("- `swarm report <text>`"));
         assert!(writer.contains("- `swarm ask <text>`"));
         assert!(!writer.contains("swarm commit"));
@@ -956,6 +970,7 @@ mod tests {
         assert!(writer.contains("- `swarm terminal spawn "));
         assert!(worker.contains("- Role: worker"));
         assert!(!worker.contains("swarm story post"));
+        assert!(!worker.contains("swarm story get"));
     }
 
     #[test]

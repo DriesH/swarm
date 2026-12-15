@@ -10,9 +10,8 @@ use swarm_ui::prelude::*;
 use swarm_ui::styles::focus_ring;
 use swarm_ui::{ThemeColors, Tooltip};
 
-use super::{PAGE_PADDING, Page, TEXT_WIDTH, caption, mono, text};
+use super::{PAGE_PADDING, Page, TEXT_WIDTH, caption, mono, plural_of, text};
 use crate::markdown;
-use crate::review_model::plural;
 use crate::review_view::ReviewView;
 use crate::story_model::StoryModel;
 
@@ -28,10 +27,6 @@ const REVIEWED_WIDTH: f32 = 96.;
 const DOT_TARGET: f32 = 24.;
 /// The rows of the To decide list before Show more.
 const DECIDE_ROWS: usize = 5;
-
-fn count(number: usize, one: &str, many: &str) -> String {
-    plural(u32::try_from(number).unwrap_or(u32::MAX), one, many)
-}
 
 /// A card of rows with a border and rounded corners.
 fn card(id: &'static str, colors: &ThemeColors) -> Stateful<Div> {
@@ -66,9 +61,9 @@ impl ReviewView {
         let facts = format!(
             "{} \u{b7} {} \u{b7} {} \u{b7} {}",
             model.short_commit(),
-            count(model.flows.len(), "flow", "flows"),
-            count(model.steps.len(), "step", "steps"),
-            count(model.file_count(), "file", "files"),
+            plural_of(model.flows.len(), "flow", "flows"),
+            plural_of(model.steps.len(), "step", "steps"),
+            plural_of(model.file_count(), "file", "files"),
         );
 
         let main = v_flex()
@@ -234,7 +229,7 @@ impl ReviewView {
             return None;
         }
 
-        let label = format!("Outdated, {}", count(total, "comment", "comments"));
+        let label = format!("Outdated, {}", plural_of(total, "comment", "comments"));
         let row = Self::story_nav_row(
             "story-outdated-row",
             label,
@@ -503,7 +498,7 @@ impl ReviewView {
                     ("story-caption", 1),
                     format!(
                         "Other changes \u{b7} {}",
-                        count(others.len(), "file", "files")
+                        plural_of(others.len(), "file", "files")
                     ),
                     colors,
                 ))
@@ -821,17 +816,7 @@ impl ReviewView {
                 .truncate()
                 .child(SharedString::from(path.to_owned())),
         )
-        .child(
-            text(11.)
-                .flex_none()
-                .px(px(8.))
-                .py(px(1.))
-                .rounded_full()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(colors.muted)
-                .bg(soft)
-                .child(SharedString::from(reason.to_owned())),
-        )
+        .child(Tag::new(reason.to_owned()))
     }
 
     /// The divider and the Other changes row of the left column. `None` without other changes.
@@ -841,36 +826,17 @@ impl ReviewView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let first = model.story.other.first()?.path.clone();
-        let files = count(model.story.other.len(), "file", "files");
-        let (soft, accent) = (colors.soft, colors.accent);
-
-        let row = accessible(
-            div().id("story-other-row"),
-            Role::Button,
-            format!("Other changes, {files}"),
-        )
-        .debug_selector(|| "story-other-row".to_owned())
-        .focusable()
-        .tab_stop(true)
-        .cursor_pointer()
-        .h(px(30.))
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .hover(move |style| style.bg(soft))
-        .focus_visible(move |style| focus_ring(style, accent))
-        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
-            this.story_show_file(&first, window, cx);
-        }))
-        .child(
-            text(13.)
-                .flex_1()
-                .text_color(colors.muted)
-                .child("Other changes"),
-        )
-        .child(mono(11.).text_color(colors.faint).child(files));
+        let files = plural_of(model.story.other.len(), "file", "files");
+        let badge = mono(11.).text_color(colors.faint).child(files.clone());
+        let row = Self::file_nav_row(
+            "story-other-row",
+            "Other changes",
+            &files,
+            first,
+            badge.into_any_element(),
+            colors,
+            cx,
+        );
 
         Some(
             v_flex()
@@ -879,6 +845,79 @@ impl ReviewView {
                 .child(row)
                 .into_any_element(),
         )
+    }
+
+    /// The Not in story row of the left column, under Other changes. `None` when the story
+    /// leaves no file out. It has its own divider when Other changes has none above it.
+    pub(super) fn not_in_story_nav_row(
+        model: &StoryModel,
+        divider: bool,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let row = Self::not_in_story_row(model, colors, cx)?;
+
+        Some(
+            v_flex()
+                .px(px(8.))
+                .when(divider, |column| {
+                    column.child(div().h(px(1.)).mx(px(8.)).my(px(12.)).bg(colors.line))
+                })
+                .child(row)
+                .into_any_element(),
+        )
+    }
+
+    pub(super) fn not_in_story_row(
+        model: &StoryModel,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Option<Stateful<Div>> {
+        let first = model.not_in_story_files().first()?.path.clone();
+        let files = plural_of(model.not_in_story_files().len(), "file", "files");
+        let tag = Tag::new(files.clone()).tone(TagTone::Warn);
+
+        Some(Self::file_nav_row(
+            "story-stale-row",
+            "Not in story",
+            &files,
+            first,
+            tag.into_any_element(),
+            colors,
+            cx,
+        ))
+    }
+
+    /// A row of the left column that shows `first` in Files: a title and a trailing badge.
+    fn file_nav_row(
+        id: &'static str,
+        title: &'static str,
+        files: &str,
+        first: String,
+        badge: AnyElement,
+        colors: &ThemeColors,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let (soft, accent) = (colors.soft, colors.accent);
+
+        accessible(div().id(id), Role::Button, format!("{title}, {files}"))
+            .debug_selector(|| id.to_owned())
+            .focusable()
+            .tab_stop(true)
+            .cursor_pointer()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .hover(move |style| style.bg(soft))
+            .focus_visible(move |style| focus_ring(style, accent))
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.story_show_file(&first, window, cx);
+            }))
+            .child(text(13.).flex_1().text_color(colors.muted).child(title))
+            .child(badge)
     }
 
     /// Opens a step from the flow map: its flow page, with the step selected and open.

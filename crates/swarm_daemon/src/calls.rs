@@ -16,7 +16,7 @@ use swarm_protocol::agent::{
     AgentRequest, AgentSummary, Call, Committed, Merged, Reply, Sent, TaskSummary, TaskUntil,
     TerminalUntil,
 };
-use swarm_protocol::story::story_schema;
+use swarm_protocol::story::{StoryGot, story_schema};
 use swarm_protocol::{
     AgentId, AgentInfo, AgentKind, AgentLifecycle, AgentRole, AgentStatus, CreateTask, Event,
     MessageKind, PrDraft, TaskBranch, TaskId, TaskInfo, TerminalId, UsageWindow,
@@ -24,10 +24,10 @@ use swarm_protocol::{
 
 use crate::Services;
 use crate::agent_socket::{MAX_WAITS, Slot, Throttle};
-use crate::agents::{Place, Plan, Refused, STOPPED_BY_USER, is_busy, lock};
+use crate::agents::{Place, Plan, Refused, STOPPED_BY_USER, lock};
 use crate::messages::{Claim, check_plan_size, check_size};
 use crate::processes::Spawn;
-use crate::{pull_requests, stats, tasks};
+use crate::{pull_requests, stats, stories, tasks};
 
 /// `wait` without a timeout.
 const DEFAULT_WAIT_SECS: u32 = 100;
@@ -221,6 +221,7 @@ impl Calls {
             Call::StoryStart => self.story_start(caller),
             Call::StoryPost { json } => self.story_post(caller, &json),
             Call::StorySchema => Self::story_schema(caller),
+            Call::StoryGet => self.story_get(caller),
 
             Call::TaskCreate {
                 name,
@@ -446,35 +447,20 @@ impl Calls {
             return refuse("review stories are off (Settings › General)");
         }
 
-        let (taken, running) = {
-            let store = lock(&self.services.store);
-            let workers: Vec<AgentInfo> = store
-                .list_agents(task.id)?
-                .into_iter()
-                .filter(|agent| agent.role == AgentRole::Worker)
-                .collect();
-
-            let mut running = None;
-            for worker in &workers {
-                let busy = is_busy(worker);
-                let writer = store
-                    .agent(worker.id)?
-                    .is_some_and(|stored| stored.story_writer);
-                if busy && writer {
-                    running = Some(worker.name.clone());
-                }
-            }
-            let taken: Vec<String> = workers.into_iter().map(|worker| worker.name).collect();
-
-            (taken, running)
-        };
-        if let Some(name) = running {
+        let taken: Vec<String> = lock(&self.services.store)
+            .list_agents(task.id)?
+            .into_iter()
+            .filter(|agent| agent.role == AgentRole::Worker)
+            .map(|worker| worker.name)
+            .collect();
+        if let Some(name) = stories::busy_writer(&self.services, task.id)? {
             return refuse(format!("the story writer {name} is still working"));
         }
 
         let (base, head) = self.services.projects.merged_range(task.id)?;
+        let refresh = self.services.projects.story(task.id)?.is_some();
         let task_brief = lock(&self.services.store).first_brief(task.id, caller.id)?;
-        let brief = story_brief(&task.name, &base, &head, task_brief.as_deref());
+        let brief = story_brief(&task.name, &base, &head, task_brief.as_deref(), refresh);
 
         let plan = agents
             .plan(caller.kind, AgentRole::Worker)?
@@ -916,6 +902,26 @@ impl Calls {
         reply_with(story_schema())
     }
 
+    /// The stored story with what is out of date in it. Only the story writer reads it.
+    fn story_get(&self, caller: &AgentInfo) -> Outcome {
+        let task = Self::task_of(caller, "read the story")?;
+
+        if !caller.story_writer {
+            return refuse("only the story writer can read the story");
+        }
+
+        let Some(view) = self.services.projects.story_view(task)? else {
+            return refuse("the task has no review story");
+        };
+        let story = serde_json::from_str(&view.json)?;
+
+        reply_with(StoryGot {
+            story,
+            out_of_date: stories::stale_steps(&view),
+            not_in_story: view.not_in_story,
+        })
+    }
+
     /// The caller's task, for a call that any agent of a task may make.
     fn task_of(caller: &AgentInfo, action: &str) -> Result<TaskId, Failure> {
         match caller.task {
@@ -966,8 +972,20 @@ fn story_name(taken: &[String]) -> String {
 }
 
 /// What the story writer is asked: the range to read and the task's own brief.
-fn story_brief(task: &str, base: &str, head: &str, task_brief: Option<&str>) -> String {
-    let mut brief = format!("Write the review story of task {task}.\n\nBase: {base}\nHead: {head}");
+fn story_brief(
+    task: &str,
+    base: &str,
+    head: &str,
+    task_brief: Option<&str>,
+    refresh: bool,
+) -> String {
+    let mut brief = if refresh {
+        format!(
+            "Refresh the review story: run `swarm story get` to read the current story with its out-of-date steps and the lines not in it. Keep every step that is not out of date as it is, with its id. Rewrite the out-of-date steps, cover the lines not in the story, and post the full story.\n\nBase: {base}\nHead: {head}"
+        )
+    } else {
+        format!("Write the review story of task {task}.\n\nBase: {base}\nHead: {head}")
+    };
 
     if let Some(task_brief) = task_brief {
         brief.push_str("\n\nThe task's brief:\n\n");
@@ -1058,15 +1076,26 @@ mod tests {
 
     #[test]
     fn the_story_brief_leaves_out_the_task_brief_when_there_is_none() {
-        let brief = story_brief("Fix", "aaa", "bbb", None);
+        let brief = story_brief("Fix", "aaa", "bbb", None, false);
 
         assert_eq!(
             brief,
             "Write the review story of task Fix.\n\nBase: aaa\nHead: bbb"
         );
         assert!(
-            story_brief("Fix", "aaa", "bbb", Some("Do it")).ends_with("The task's brief:\n\nDo it")
+            story_brief("Fix", "aaa", "bbb", Some("Do it"), false)
+                .ends_with("The task's brief:\n\nDo it")
         );
+    }
+
+    #[test]
+    fn a_refresh_brief_names_story_get_and_keeps_the_range_and_the_task_brief() {
+        let brief = story_brief("Fix", "aaa", "bbb", Some("Do it"), true);
+
+        assert!(brief.starts_with("Refresh the review story: run `swarm story get`"));
+        assert!(brief.contains("Keep every step that is not out of date as it is, with its id."));
+        assert!(brief.contains("Base: aaa\nHead: bbb"));
+        assert!(brief.ends_with("The task's brief:\n\nDo it"));
     }
 
     fn task_with_orchestrator(status: AgentStatus, lifecycle: AgentLifecycle) -> TaskInfo {
@@ -1088,6 +1117,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            story_writer: false,
         };
 
         TaskInfo {

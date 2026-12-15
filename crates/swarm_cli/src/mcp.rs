@@ -379,6 +379,13 @@ const TOOLS: &[Tool] = &[
         build: |_| Ok(Command::StorySchema),
     },
     Tool {
+        name: "story_get",
+        description: "The stored review story as JSON, then the steps that are out of date and the changed lines that are not in it. Only the story writer can read it. Use it to refresh a story.",
+        audience: Audience::Only(&[Role::Worker]),
+        schema: || schema(&[], &[]),
+        build: |_| Ok(Command::StoryGet),
+    },
+    Tool {
         name: "tile_grow",
         description: "Make the tile of a worker large, so the user sees more of it. The layout decides, and it ignores the request for a tile the user minimized. No agent gets a message.",
         audience: Audience::Only(&[Role::Orchestrator, Role::Worker]),
@@ -1267,6 +1274,7 @@ mod tests {
                 "wait",
                 "story_post",
                 "story_schema",
+                "story_get",
                 "tile_grow",
                 "tile_shrink"
             ]
@@ -1581,7 +1589,7 @@ mod tests {
         assert_eq!(reply["result"]["resultType"], "complete");
         assert_eq!(
             reply["result"]["tools"].as_array().expect("tools").len(),
-            15
+            16
         );
     }
 

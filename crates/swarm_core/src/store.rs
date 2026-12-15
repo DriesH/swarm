@@ -981,6 +981,34 @@ impl Store {
         Ok(())
     }
 
+    /// Moves the story of the task to `commit`, with its json and fingerprint, when it is
+    /// still the one that was read: same commit and same json. False when it is not.
+    pub fn move_story(
+        &self,
+        task: TaskId,
+        (old_commit, old_json): (&str, &str),
+        commit: &str,
+        fingerprint: u64,
+        json: &str,
+    ) -> Result<bool, Error> {
+        let fingerprint = i64::from_ne_bytes(fingerprint.to_ne_bytes());
+
+        let changed = self.connection.execute(
+            "UPDATE stories SET commit_sha = ?1, fingerprint = ?2, json = ?3
+             WHERE task = ?4 AND commit_sha = ?5 AND json = ?6",
+            params![
+                commit,
+                fingerprint,
+                json,
+                to_row(task.0)?,
+                old_commit,
+                old_json,
+            ],
+        )?;
+
+        Ok(changed == 1)
+    }
+
     /// The story of a task.
     pub fn story(&self, task: TaskId) -> Result<Option<StoredStory>, Error> {
         let stored = self
@@ -1349,6 +1377,7 @@ impl Store {
             created_at: from_row(created_at)?,
             started_at: None,
             ended_at: None,
+            story_writer: agent.story_writer,
         })
     }
 
@@ -2075,6 +2104,7 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgent> {
     let created_at: i64 = row.get(16)?;
     let ended_at: Option<i64> = row.get(17)?;
     let started_at: Option<i64> = row.get(18)?;
+    let story_writer: bool = row.get(19)?;
 
     Ok(StoredAgent {
         info: AgentInfo {
@@ -2095,10 +2125,11 @@ fn agent_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgent> {
             created_at: created_at.unsigned_abs(),
             started_at: started_at.map(i64::unsigned_abs),
             ended_at: ended_at.map(i64::unsigned_abs),
+            story_writer,
         },
         session_id: row.get(6)?,
         session_confirmed: row.get(12)?,
-        story_writer: row.get(19)?,
+        story_writer,
     })
 }
 

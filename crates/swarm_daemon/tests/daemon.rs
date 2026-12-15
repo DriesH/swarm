@@ -14279,3 +14279,382 @@ esac"#,
             .story_writer
     );
 }
+
+/// Like [`story_fixture`], with a second round after the notice of the first. The test
+/// opens `go-c`, the orchestrator starts `api2`, which edits `src.txt` and commits, then
+/// opens `go-d`. The orchestrator gets the second `story` message and starts another story
+/// writer. The first story writer runs `writer`; `story-2` waits for `writer2`.
+fn refresh_fixture(writer: &str) -> Fixture {
+    refresh_fixture_editing(
+        writer,
+        r#"    printf 'one\nTWO\nthree\nfour\n' > src.txt
+    git add src.txt
+    commit "edit src""#,
+    )
+}
+
+/// [`refresh_fixture`] where the second worker runs `edit` instead of editing `src.txt`.
+fn refresh_fixture_editing(writer: &str, edit: &str) -> Fixture {
+    notice_fixture(&format!(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  swarm spawn api --kind claude --brief "build" > "$OUT/spawn.out" 2>&1
+  gate go-a
+  working
+  finished
+  mark rested-a
+  IFS= read -r message
+  working
+  swarm story start > "$OUT/start.out" 2>&1
+  gate go-b
+  finished
+  mark rested-b
+  gate go-c
+  working
+  swarm spawn api2 --kind claude --brief "edit" > "$OUT/spawn2.out" 2>&1
+  gate go-d
+  finished
+  mark rested-c
+  message2=""
+  until echo "$message2" | grep -q "out of date"; do IFS= read -r message2; done
+  echo "$message2" > "$OUT/story-message2"
+  working
+  swarm story start > "$OUT/start2.out" 2>&1
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  working
+  case "$SWARM_AGENT_NAME" in
+  story-2)
+    gate writer2
+    ;;
+  story*)
+{writer}
+    swarm report "story posted" > "$OUT/report.out" 2>&1
+    mark writer-done
+    finished
+    ;;
+  api2)
+{edit}
+    finished
+    ;;
+  *)
+    printf 'one\ntwo\nthree\n' > src.txt
+    git add src.txt
+    commit "add src"
+    swarm story get > "$OUT/nonwriter.out" 2>&1
+    echo $? > "$OUT/nonwriter.code"
+    finished
+    ;;
+  esac
+  sleep 30
+  ;;
+esac"#
+    ))
+}
+
+/// Runs the first round of [`refresh_fixture`]: the story is posted and the notice is out.
+fn first_round_of_refresh(fixture: &Fixture) -> (Daemon, Client, TaskInfo, Repo) {
+    let (daemon, mut client, task, repo) = start_story_task(fixture);
+
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    fixture.open_gate("go-b");
+    client.next_notice();
+
+    (daemon, client, task, repo)
+}
+
+#[test]
+fn an_out_of_date_story_asks_the_orchestrator_for_a_refresh_with_the_lists() {
+    let fixture = refresh_fixture(&story_script("good", 3));
+    let (_daemon, mut client, _task, _repo) = first_round_of_refresh(&fixture);
+
+    fixture.open_gate("go-c");
+    fixture.read_when_written("spawn2.out");
+    fixture.open_gate("go-d");
+    let message = client.wait_for_message(|message| {
+        message.kind == MessageKind::Story && message.text.contains("out of date")
+    });
+
+    assert!(message.from.is_none());
+    assert!(
+        message.text.starts_with(
+            "The review story is out of date. Start the story writer with `swarm story start`."
+        ),
+        "{}",
+        message.text
+    );
+    assert!(
+        message
+            .text
+            .ends_with("\nOut of date: step\nNot in story: \"src.txt\":4-4"),
+        "{}",
+        message.text
+    );
+    let first_line = fixture.read_when_written("story-message2");
+    assert!(
+        first_line.starts_with("The review story is out of date."),
+        "{first_line}"
+    );
+}
+
+#[test]
+fn the_first_story_message_is_the_plain_ask() {
+    let fixture = refresh_fixture(&story_script("good", 3));
+    let (_daemon, mut client, _task, _repo) = start_story_task(&fixture);
+
+    fixture.open_gate("go-a");
+    let message = client.wait_for_message(|message| message.kind == MessageKind::Story);
+
+    assert!(
+        message.text.starts_with("Every worker is done."),
+        "{}",
+        message.text
+    );
+    assert!(!message.text.contains("Out of date"), "{}", message.text);
+}
+
+#[test]
+fn story_get_prints_the_story_and_the_lists_and_is_refused_for_a_worker() {
+    let writer = format!(
+        r#"{}    printf 'one\nTWO\nthree\nfour\n' > src.txt
+    git add src.txt
+    commit "edit src"
+    swarm story get > "$OUT/get.out" 2>&1
+"#,
+        story_script("good", 3)
+    );
+    let fixture = refresh_fixture(&writer);
+    let (_daemon, _client, _task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+
+    let printed = fixture.read_when("get.out", |text| text.contains("Not in story:"));
+    let mut lines = printed.lines();
+    let story: serde_json::Value =
+        serde_json::from_str(lines.next().expect("the story line")).expect("the story is JSON");
+
+    assert_eq!(story["title"], "Work");
+    assert_eq!(lines.next(), Some("Out of date: step"));
+    assert_eq!(lines.next(), Some("Not in story: \"src.txt\":4-4"));
+    assert_eq!(
+        fixture.read_when_written("nonwriter.out").trim(),
+        "swarm: only the story writer can read the story"
+    );
+    assert_eq!(fixture.read_when_written("nonwriter.code").trim(), "1");
+}
+
+#[test]
+fn the_story_writer_is_marked_in_the_agent_info() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (_daemon, mut client, _task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+
+    let agents = client.projects().remove(0).tasks.remove(0).agents;
+    let flags: Vec<(&str, bool)> = agents
+        .iter()
+        .map(|agent| (agent.name.as_str(), agent.story_writer))
+        .collect();
+
+    assert!(flags.contains(&("story", true)), "{flags:?}");
+    assert!(flags.contains(&("orchestrator", false)), "{flags:?}");
+    assert!(flags.contains(&("api", false)), "{flags:?}");
+}
+
+/// A writer script that commits `lock.txt` and posts a story with `lock.txt` in `other`.
+const STORY_WITH_OTHER: &str = r#"    printf 'a\n' > lock.txt
+    git add lock.txt
+    commit "lock"
+    cat > "$OUT/other.json" <<'JSON'
+{"title":"Work","overview":"What it does.","lanes":[{"id":"app","label":"App"}],
+"flows":[{"id":"flow","title":"A flow","summary":"What happens.","steps":[{"id":"step",
+"title":"A step","lane":"app","what":"It happens.","code":[{"path":"src.txt","lines":[1,3]}]}]}],
+"other":[{"path":"lock.txt","reason":"Lock file"}]}
+JSON
+    swarm story post "$OUT/other.json" > "$OUT/other.out" 2>&1
+"#;
+
+fn commit_lock_by_hand(task: &TaskInfo) {
+    std::fs::write(task.worktree.join("lock.txt"), "b\n").expect("write");
+    git_output(&task.worktree, &["add", "lock.txt"]);
+    git_output(
+        &task.worktree,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "lock by hand",
+        ],
+    );
+}
+
+#[test]
+fn refresh_story_keeps_a_story_that_is_not_out_of_date_without_a_writer() {
+    let fixture = story_fixture(STORY_WITH_OTHER);
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    fixture.open_gate("go-b");
+    client.next_notice();
+    commit_lock_by_hand(&task);
+
+    let seen = refresh(&mut client, task.id).expect("refreshed");
+
+    assert!(
+        seen.iter()
+            .any(|event| matches!(event, Event::StoryChanged { task: id } if *id == task.id)),
+        "{seen:?}"
+    );
+    assert!(
+        !seen.iter().any(|event| matches!(
+            event,
+            Event::MessageSent { message } if message.kind == MessageKind::Story
+        )),
+        "{seen:?}"
+    );
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+    assert_eq!(refused, "the review story is current");
+}
+
+#[test]
+fn the_next_ready_for_review_keeps_a_story_that_is_not_out_of_date_and_announces() {
+    let fixture = refresh_fixture_editing(
+        STORY_WITH_OTHER,
+        r#"    printf 'b\n' > lock.txt
+    git add lock.txt
+    commit "edit lock""#,
+    );
+    let (_daemon, mut client, _task, _repo) = first_round_of_refresh(&fixture);
+
+    fixture.open_gate("go-c");
+    fixture.read_when_written("spawn2.out");
+    fixture.open_gate("go-d");
+    let notice = client.next_notice();
+
+    assert_eq!(notice.kind, NoticeKind::ReadyForReview);
+}
+
+#[test]
+fn refresh_story_is_refused_when_it_was_asked_for_already() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    fixture.open_gate("go-b");
+    client.next_notice();
+    commit_by_hand(&task);
+    refresh(&mut client, task.id).expect("refreshed");
+
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+
+    assert_eq!(refused, "the story was asked for already");
+}
+
+fn refresh(client: &mut Client, task: TaskId) -> Result<Vec<Event>, String> {
+    client.until_done(&Request::RefreshStory { call: CALL, task })
+}
+
+/// A commit of the user in the task worktree, as if made by hand.
+fn commit_by_hand(task: &TaskInfo) {
+    std::fs::write(task.worktree.join("src.txt"), "one\ntwo\nthree\nfour\n").expect("write");
+    git_output(&task.worktree, &["add", "src.txt"]);
+    git_output(
+        &task.worktree,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-q",
+            "-m",
+            "by hand",
+        ],
+    );
+}
+
+#[test]
+fn refresh_story_posts_the_refresh_at_once_when_everything_is_done() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+    fixture.open_gate("go-b");
+    client.next_notice();
+    commit_by_hand(&task);
+
+    let seen = refresh(&mut client, task.id).expect("refreshed");
+
+    let text = seen
+        .iter()
+        .find_map(|event| match event {
+            Event::MessageSent { message }
+                if message.kind == MessageKind::Story && message.text.contains("out of date") =>
+            {
+                Some(message.text.clone())
+            }
+            _ => None,
+        })
+        .expect("the refresh message");
+    assert!(
+        text.ends_with("\nOut of date: none\nNot in story: \"src.txt\":4-4"),
+        "{text}"
+    );
+}
+
+#[test]
+fn refresh_story_is_refused_while_the_story_is_current() {
+    let fixture = story_fixture(&story_script("good", 3));
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+    fixture.open_gate("go-a");
+    fixture.read_when_written("writer-done");
+
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+
+    assert_eq!(refused, "the review story is current");
+}
+
+#[test]
+fn refresh_story_is_refused_without_a_story() {
+    let fixture = story_fixture("    :");
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+
+    assert_eq!(refused, "the task has no review story");
+}
+
+#[test]
+fn refresh_story_is_refused_when_stories_are_off() {
+    let fixture = story_fixture(&story_script("good", 3));
+    turn_stories_off(&fixture);
+    let (_daemon, mut client, task, _repo) = start_story_task(&fixture);
+
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+
+    assert!(refused.starts_with("review stories are off"), "{refused}");
+}
+
+#[test]
+fn refresh_story_is_refused_while_a_story_writer_works() {
+    let fixture = refresh_fixture(&story_script("good", 3));
+    let (_daemon, mut client, task, _repo) = first_round_of_refresh(&fixture);
+    fixture.open_gate("go-c");
+    fixture.read_when_written("spawn2.out");
+    fixture.open_gate("go-d");
+    fixture.read_when_written("start2.out");
+
+    let refused = refresh(&mut client, task.id).expect_err("refused");
+
+    assert_eq!(refused, "the story writer story-2 is still working");
+}

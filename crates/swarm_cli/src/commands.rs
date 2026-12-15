@@ -9,6 +9,7 @@ use swarm_protocol::agent::{
     AgentSummary, Call, Committed, InboxMessage, Merged, Sent, TaskSummary, TaskUntil,
     TerminalSize, TerminalSummary, TerminalText, TerminalUntil, TerminalWaited, render_inbox,
 };
+use swarm_protocol::story::{StoryGot, not_in_story_line, out_of_date_line};
 use swarm_protocol::{AgentId, AgentKind, AgentLifecycle, GridSize, TaskId, TerminalId};
 
 use crate::session::Session;
@@ -70,6 +71,7 @@ pub(crate) enum Command {
         json: String,
     },
     StorySchema,
+    StoryGet,
     /// `agent` is an agent ID or a worker name; `None` is the caller's own tile.
     TileGrow {
         agent: Option<String>,
@@ -228,6 +230,19 @@ impl Command {
                 let short: String = kept.commit.chars().take(7).collect();
 
                 Ok(output(result, format!("story posted at {short}")))
+            }
+            Self::StoryGet => {
+                let result = session.call(Call::StoryGet)?;
+                let got: StoryGot = decode(&result)?;
+                let story = serde_json::to_string(&got.story)
+                    .map_err(|error| format!("cannot print the story: {error}"))?;
+                let text = format!(
+                    "{story}\n{}\n{}",
+                    out_of_date_line(&got.out_of_date, None),
+                    not_in_story_line(&got.not_in_story, None)
+                );
+
+                Ok(output(result, text))
             }
             Self::StorySchema => {
                 let result = session.call(Call::StorySchema)?;

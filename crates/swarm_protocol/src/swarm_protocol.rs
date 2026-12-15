@@ -26,7 +26,7 @@ pub use client::{
 pub use daemon_stop::{Host, Signal, StopError, System, stop_daemon};
 
 /// Bumped on every incompatible change; the daemon refuses other versions.
-pub const VERSION: u32 = 34;
+pub const VERSION: u32 = 35;
 
 /// The most messages [`Request::ListMessages`] returns.
 pub const MESSAGES_LISTED: usize = 500;
@@ -202,6 +202,22 @@ pub struct AgentInfo {
     /// When its process last ended, in milliseconds since the Unix epoch. `None` while
     /// it runs or before it starts.
     pub ended_at: Option<u64>,
+    /// A worker that writes the task's review story.
+    pub story_writer: bool,
+}
+
+impl AgentInfo {
+    /// The agent is starting, or runs and works, waits on something or is not known yet.
+    pub fn is_busy(&self) -> bool {
+        match self.lifecycle {
+            AgentLifecycle::Starting => true,
+            AgentLifecycle::Running => matches!(
+                self.status,
+                AgentStatus::Unknown | AgentStatus::Working | AgentStatus::Blocked(_)
+            ),
+            AgentLifecycle::Resumable | AgentLifecycle::Stopped => false,
+        }
+    }
 }
 
 /// One task: its own branch and task worktree.
@@ -740,7 +756,11 @@ pub const STORY_BLOCK_ROWS: usize = 2_000;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct StoryView {
     pub task: TaskId,
+    /// The commit the story was posted at.
     pub commit: String,
+    /// The Merged head the code of the steps is shown at. Equals `commit` while the story
+    /// is current.
+    pub head: String,
     /// The Merged fingerprint the story was checked against; equal to the current one
     /// while the story is current.
     pub fingerprint: u64,
@@ -749,6 +769,10 @@ pub struct StoryView {
     pub posted_at: u64,
     /// One per step of the story, in story order (flows, then steps).
     pub steps: Vec<StoryStepCode>,
+    /// Changed lines of the Merged diff at `head` that no step and no `other` entry covers.
+    pub not_in_story: Vec<NotInStory>,
+    /// The code of each finding at `head`, in story order.
+    pub findings: Vec<FindingCode>,
     /// The steps the user marked reviewed, with the digest of their code at that time.
     pub marks: Vec<StoryMark>,
     /// The findings the user marked as not an issue.
@@ -763,8 +787,27 @@ pub struct StoryStepCode {
     pub digest: u64,
     /// Any block holds an added or deleted line, or is a binary, mode or deleted-file change.
     pub changed: bool,
+    /// A line of the step's code changed since the story's commit, or its file was
+    /// deleted. The blocks show the code near where it was.
+    pub stale: bool,
     /// One per code ref of the step, in its order.
     pub blocks: Vec<StoryBlock>,
+}
+
+/// The code refs of one story finding, mapped to the Merged head.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct FindingCode {
+    pub id: String,
+    /// The finding's refs, in their order. A stale ref keeps its best-effort range.
+    pub code: Vec<story::CodeRef>,
+}
+
+/// Changed lines of one file that the story leaves out.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct NotInStory {
+    pub path: String,
+    /// Inclusive new-side line ranges. Empty means the whole file.
+    pub lines: Vec<(u32, u32)>,
 }
 
 /// The code one code ref of a step points at.
@@ -1512,6 +1555,13 @@ pub enum Request {
         digest: u64,
         reviewed: bool,
     },
+    /// Asks the orchestrator to start the story writer for a story that is out of date.
+    /// Refused when stories are off, the task has no story, the story is current, or a
+    /// story writer of the task works. Answered with [`Event::Done`].
+    RefreshStory {
+        call: CallId,
+        task: TaskId,
+    },
     /// Marks a story finding as not an issue, or clears the mark. Answered with
     /// [`Event::Done`].
     SetFindingDismissed {
@@ -2005,5 +2055,127 @@ mod tests {
         let result: Result<Request, _> = read(&mut frame.as_slice(), &mut Vec::new());
 
         assert!(matches!(result, Err(FrameError::TooLarge(_))));
+    }
+
+    fn step_comment(code: Vec<story::CodeRef>) -> ReviewComment {
+        ReviewComment {
+            id: CommentId(1),
+            task: TaskId(2),
+            parent: None,
+            source: ReviewSource::Merged,
+            anchor: CommentAnchor::Step(StepAnchor {
+                step: Some("s1".to_owned()),
+                title: "Step".to_owned(),
+                code,
+                finding: None,
+            }),
+            body: "text".to_owned(),
+            state: CommentState::Pending,
+            to: None,
+            outdated: false,
+            created_at: 3,
+            sent_at: None,
+            delivered_at: None,
+        }
+    }
+
+    #[test]
+    fn a_step_comment_with_a_whole_file_ref_round_trips() {
+        let comment = step_comment(vec![
+            story::CodeRef {
+                path: "a.rs".to_owned(),
+                lines: None,
+            },
+            story::CodeRef {
+                path: "b.rs".to_owned(),
+                lines: Some([3, 9]),
+            },
+        ]);
+
+        let bytes = postcard::to_stdvec(&comment).unwrap();
+        let back: ReviewComment = postcard::from_bytes(&bytes).unwrap();
+
+        assert_eq!(back, comment);
+    }
+
+    #[test]
+    fn a_story_view_with_findings_round_trips() {
+        let view = StoryView {
+            task: TaskId(2),
+            commit: "abc".to_owned(),
+            head: "def".to_owned(),
+            fingerprint: 7,
+            json: "{}".to_owned(),
+            posted_at: 5,
+            steps: Vec::new(),
+            not_in_story: vec![NotInStory {
+                path: "c.rs".to_owned(),
+                lines: vec![(1, 2)],
+            }],
+            findings: vec![FindingCode {
+                id: "f1".to_owned(),
+                code: vec![
+                    story::CodeRef {
+                        path: "a.rs".to_owned(),
+                        lines: None,
+                    },
+                    story::CodeRef {
+                        path: "b.rs".to_owned(),
+                        lines: Some([1, 4]),
+                    },
+                ],
+            }],
+            marks: Vec::new(),
+            dismissed: vec!["f2".to_owned()],
+        };
+
+        let bytes = postcard::to_stdvec(&view).unwrap();
+        let back: StoryView = postcard::from_bytes(&bytes).unwrap();
+
+        assert_eq!(back, view);
+    }
+
+    #[test]
+    fn a_code_ref_without_lines_still_parses_from_json() {
+        let parsed: story::CodeRef = serde_json::from_str(r#"{"path":"a.rs"}"#).unwrap();
+
+        assert_eq!(parsed.lines, None);
+    }
+
+    fn agent(lifecycle: AgentLifecycle, status: AgentStatus) -> AgentInfo {
+        AgentInfo {
+            id: AgentId(1),
+            project: ProjectId(1),
+            task: Some(TaskId(1)),
+            role: AgentRole::Worker,
+            kind: AgentKind::ClaudeCode,
+            model: String::new(),
+            name: "worker".to_owned(),
+            worktree: PathBuf::new(),
+            branch: String::new(),
+            terminal: None,
+            status,
+            message: None,
+            lifecycle,
+            revision: 0,
+            created_at: 0,
+            started_at: None,
+            ended_at: None,
+            story_writer: false,
+        }
+    }
+
+    #[test]
+    fn an_agent_that_starts_or_works_is_busy() {
+        assert!(agent(AgentLifecycle::Starting, AgentStatus::Idle).is_busy());
+        assert!(agent(AgentLifecycle::Running, AgentStatus::Working).is_busy());
+        assert!(agent(AgentLifecycle::Running, AgentStatus::Unknown).is_busy());
+    }
+
+    #[test]
+    fn an_agent_that_rests_or_ended_is_not_busy() {
+        assert!(!agent(AgentLifecycle::Running, AgentStatus::Done).is_busy());
+        assert!(!agent(AgentLifecycle::Stopped, AgentStatus::Working).is_busy());
+        assert!(!agent(AgentLifecycle::Resumable, AgentStatus::Working).is_busy());
     }
 }

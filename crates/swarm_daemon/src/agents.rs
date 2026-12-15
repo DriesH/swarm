@@ -56,6 +56,12 @@ const DRAFT_PATIENCE: Duration = Duration::from_secs(60);
 /// How often the daemon looks for agents that rested long enough to stop.
 const IDLE_CHECK: Duration = Duration::from_secs(60);
 
+/// How long "ready for review" waits for a story before it goes out without one.
+const STORY_WAIT: Duration = Duration::from_mins(20);
+
+/// How often a hold that timed out looks again for a chance to send the notice.
+const STORY_RECHECK: Duration = Duration::from_mins(1);
+
 /// Why an agent that the user stopped cannot start more agents.
 pub(crate) const STOPPED_BY_USER: &str = "the user stopped you, so nothing new starts";
 
@@ -444,6 +450,8 @@ pub(crate) struct Agents {
     reviews: Mutex<HashMap<TaskId, ReviewWatch>>,
     /// Decides what happens when a task is ready for review. Without one, the notice goes out.
     on_ready: Mutex<Option<ReadyHook>>,
+    /// How long a held "ready for review" waits for the story.
+    story_wait: Mutex<Duration>,
     /// The daemon is stopping, so agents that end are not broken.
     shutting_down: AtomicBool,
     /// The last settings error that was logged, so one error is logged once.
@@ -477,6 +485,9 @@ struct ReviewWatch {
     claim: u64,
     /// Whether a review story holds the notice back.
     story: StoryHold,
+    /// When the wait for the story ends. From then on a busy story writer and an
+    /// unanswered ask do not hold the notice back.
+    deadline: Option<Instant>,
 }
 
 /// The swarm is ready for review: the orchestrator rests and every worker is done.
@@ -522,8 +533,15 @@ impl ReviewWatch {
 
     /// The orchestrator rests and the user has not heard yet, so only a worker can still
     /// hold the notice back.
-    fn may_be_ready(&self) -> bool {
-        self.resting && !self.asked && !self.sent && !matches!(self.story, StoryHold::Waiting(_))
+    fn may_be_ready(&self, now: Instant) -> bool {
+        let waiting = matches!(self.story, StoryHold::Waiting(_)) && !self.overdue(now);
+
+        self.resting && !self.asked && !self.sent && !waiting
+    }
+
+    /// The wait for the story is over.
+    fn overdue(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|deadline| now >= deadline)
     }
 
     /// The claim of `ready` is the current one and the orchestrator still rests.
@@ -532,15 +550,34 @@ impl ReviewWatch {
     }
 
     /// Turns a current claim into a wait for the story of `fingerprint`.
-    fn hold(&mut self, claim: u64, fingerprint: u64) -> bool {
+    fn hold(&mut self, claim: u64, fingerprint: u64, deadline: Instant) -> bool {
         if !self.holds(claim) {
             return false;
         }
 
         self.sent = false;
         self.story = StoryHold::Waiting(fingerprint);
+        self.deadline = Some(deadline);
 
         true
+    }
+
+    /// The notice of `claim` is still due and the story of `fingerprint` still holds it.
+    fn waits_for(&self, claim: u64, fingerprint: u64) -> bool {
+        let held = matches!(
+            self.story,
+            StoryHold::Waiting(held) | StoryHold::Asked(held) if held == fingerprint
+        );
+
+        self.claim == claim && !self.sent && held
+    }
+
+    /// The notice goes out after the wait for the story: the ask counts as answered.
+    fn time_out(&mut self) {
+        self.deadline = None;
+        if let StoryHold::Waiting(fingerprint) = self.story {
+            self.story = StoryHold::Asked(fingerprint);
+        }
     }
 
     /// A worker works, so the next time the swarm rests is news again.
@@ -552,26 +589,16 @@ impl ReviewWatch {
     }
 }
 
-/// The task has workers and every one of them is done or ended.
-fn workers_done(agents: &[AgentInfo]) -> bool {
+/// The task has workers and every one of them is done or ended. A story writer does not
+/// count when `ignore_writers` is set.
+fn workers_done(agents: &[AgentInfo], ignore_writers: bool) -> bool {
     let mut workers = agents
         .iter()
         .filter(|agent| agent.role == AgentRole::Worker)
         .peekable();
 
-    workers.peek().is_some() && workers.all(|worker| !is_busy(worker))
-}
-
-/// The agent is starting, or runs and works, waits on something or is not known yet.
-pub(crate) fn is_busy(agent: &AgentInfo) -> bool {
-    match agent.lifecycle {
-        AgentLifecycle::Starting => true,
-        AgentLifecycle::Running => matches!(
-            agent.status,
-            AgentStatus::Unknown | AgentStatus::Working | AgentStatus::Blocked(_)
-        ),
-        AgentLifecycle::Resumable | AgentLifecycle::Stopped => false,
-    }
+    workers.peek().is_some()
+        && workers.all(|worker| (ignore_writers && worker.story_writer) || !worker.is_busy())
 }
 
 /// Gets the agent and whether the user stopped it.
@@ -601,6 +628,7 @@ impl Agents {
             removing: Mutex::default(),
             reviews: Mutex::default(),
             on_ready: Mutex::default(),
+            story_wait: Mutex::new(STORY_WAIT),
             shutting_down: AtomicBool::new(false),
             settings_error: Mutex::default(),
             settings_warnings: Mutex::default(),
@@ -2156,15 +2184,24 @@ impl Agents {
     /// once per round of work. It happens when the last of the two happens, so a worker
     /// that finishes after the orchestrator rested counts too.
     fn send_review_if_ready(&self, task: TaskId) {
+        let now = Instant::now();
         let mut reviews = lock(&self.reviews);
-        let Some(watch) = reviews.get_mut(&task).filter(|watch| watch.may_be_ready()) else {
+        let Some(watch) = reviews
+            .get_mut(&task)
+            .filter(|watch| watch.may_be_ready(now))
+        else {
             return;
         };
 
-        let Some((orchestrator, name)) = self.orchestrator_when_workers_are_done(task) else {
+        let overdue = watch.overdue(now);
+        let Some((orchestrator, name)) = self.orchestrator_when_workers_are_done(task, overdue)
+        else {
             return;
         };
 
+        if overdue {
+            watch.time_out();
+        }
         watch.sent = true;
         watch.claim += 1;
         let claim = watch.claim;
@@ -2201,8 +2238,10 @@ impl Agents {
     /// orchestrator still rests.
     pub(crate) fn announce_ready(&self, ready: &ReviewReady) {
         let current = lock(&self.reviews)
-            .get(&ready.task)
-            .is_some_and(|watch| watch.holds(ready.claim));
+            .get_mut(&ready.task)
+            .filter(|watch| watch.holds(ready.claim))
+            .map(|watch| watch.deadline = None)
+            .is_some();
 
         if current {
             self.send_ready_notice(ready);
@@ -2211,10 +2250,83 @@ impl Agents {
 
     /// Holds the notice back until the review story of `fingerprint` was written. False
     /// when the claim is stale.
-    pub(crate) fn hold_review(&self, ready: &ReviewReady, fingerprint: u64) -> bool {
-        lock(&self.reviews)
+    pub(crate) fn hold_review(self: &Arc<Self>, ready: &ReviewReady, fingerprint: u64) -> bool {
+        let deadline = Instant::now() + *lock(&self.story_wait);
+        let held = lock(&self.reviews)
             .get_mut(&ready.task)
-            .is_some_and(|watch| watch.hold(ready.claim, fingerprint))
+            .is_some_and(|watch| watch.hold(ready.claim, fingerprint, deadline));
+
+        if held {
+            self.expire_hold_later(ready.task, ready.claim, fingerprint, deadline);
+        }
+
+        held
+    }
+
+    /// After the deadline, looks every minute for a chance to send the notice while the
+    /// claim is current and the notice is not out, so a story writer that hangs or never
+    /// posts cannot block "ready for review" for good, and a busy orchestrator only
+    /// delays it.
+    fn expire_hold_later(
+        self: &Arc<Self>,
+        task: TaskId,
+        claim: u64,
+        fingerprint: u64,
+        deadline: Instant,
+    ) {
+        let agents = Arc::downgrade(self);
+        let recheck = STORY_RECHECK.min(*lock(&self.story_wait));
+
+        let spawned = thread::Builder::new()
+            .name("story-wait".into())
+            .spawn(move || {
+                sleep_for(deadline.saturating_duration_since(Instant::now()));
+
+                while let Some(agents) = agents.upgrade() {
+                    let due = lock(&agents.reviews)
+                        .get(&task)
+                        .is_some_and(|watch| watch.waits_for(claim, fingerprint));
+                    if !due {
+                        return;
+                    }
+
+                    agents.send_review_if_ready(task);
+                    drop(agents);
+
+                    sleep_for(recheck);
+                }
+            });
+        if let Err(error) = spawned {
+            log::error!("cannot time the story wait: {error}");
+        }
+    }
+
+    /// Records that the story was asked for `fingerprint`, so the next "ready for
+    /// review" does not ask again. False, and nothing recorded, when that fingerprint was
+    /// asked for already or a "ready for review" waits for a story.
+    pub(crate) fn mark_story_asked(&self, task: TaskId, fingerprint: u64) -> bool {
+        let mut reviews = lock(&self.reviews);
+        let watch = reviews.entry(task).or_default();
+
+        match watch.story {
+            StoryHold::Waiting(_) => return false,
+            StoryHold::Asked(asked) if asked == fingerprint => return false,
+            StoryHold::Asked(_) | StoryHold::NotAsked => {}
+        }
+
+        watch.story = StoryHold::Asked(fingerprint);
+        watch.deadline = None;
+
+        true
+    }
+
+    /// Undoes [`Self::mark_story_asked`] when the ask could not be sent.
+    pub(crate) fn forget_story_ask(&self, task: TaskId, fingerprint: u64) {
+        if let Some(watch) = lock(&self.reviews).get_mut(&task)
+            && watch.story == StoryHold::Asked(fingerprint)
+        {
+            watch.story = StoryHold::NotAsked;
+        }
     }
 
     /// Takes the hold back, so the notice goes out now and not a second time later.
@@ -2227,6 +2339,7 @@ impl Agents {
         if watch.claim == ready.claim && watch.story == StoryHold::Waiting(fingerprint) {
             watch.sent = true;
             watch.story = StoryHold::Asked(fingerprint);
+            watch.deadline = None;
         }
     }
 
@@ -2249,14 +2362,18 @@ impl Agents {
 
     /// The running orchestrator and the task's name, when the task has workers and none
     /// of them is busy.
-    fn orchestrator_when_workers_are_done(&self, task: TaskId) -> Option<(AgentInfo, String)> {
+    fn orchestrator_when_workers_are_done(
+        &self,
+        task: TaskId,
+        ignore_writers: bool,
+    ) -> Option<(AgentInfo, String)> {
         let store = lock(&self.store);
         let found = store
             .list_agents(task)
             .and_then(|agents| Ok((agents, store.task(task)?)));
 
         match found {
-            Ok((agents, Some(task))) if workers_done(&agents) => agents
+            Ok((agents, Some(task))) if workers_done(&agents, ignore_writers) => agents
                 .into_iter()
                 .find(|agent| {
                     agent.role == AgentRole::Orchestrator
@@ -2708,6 +2825,7 @@ mod tests {
                 created_at: 0,
                 started_at: None,
                 ended_at: None,
+                story_writer: false,
             },
             plan: test_plan(kind, AgentRole::Orchestrator),
             token: String::new(),
@@ -3057,14 +3175,18 @@ mod tests {
         }
     }
 
+    fn done(agents: &[AgentInfo]) -> bool {
+        workers_done(agents, false)
+    }
+
     fn worker(lifecycle: AgentLifecycle, status: AgentStatus) -> AgentInfo {
         member(AgentRole::Worker, lifecycle, status)
     }
 
     #[test]
     fn a_task_without_workers_is_not_done() {
-        assert!(!workers_done(&[]));
-        assert!(!workers_done(&[member(
+        assert!(!done(&[]));
+        assert!(!done(&[member(
             AgentRole::Orchestrator,
             AgentLifecycle::Running,
             AgentStatus::Idle
@@ -3075,12 +3197,12 @@ mod tests {
     fn a_working_blocked_or_starting_worker_is_not_done() {
         let running = |status| [worker(AgentLifecycle::Running, status)];
 
-        assert!(!workers_done(&running(AgentStatus::Working)));
-        assert!(!workers_done(&running(AgentStatus::Blocked(
+        assert!(!done(&running(AgentStatus::Working)));
+        assert!(!done(&running(AgentStatus::Blocked(
             swarm_term::BlockedKind::Permission
         ))));
-        assert!(!workers_done(&running(AgentStatus::Unknown)));
-        assert!(!workers_done(&[worker(
+        assert!(!done(&running(AgentStatus::Unknown)));
+        assert!(!done(&[worker(
             AgentLifecycle::Starting,
             AgentStatus::Unknown
         )]));
@@ -3090,7 +3212,7 @@ mod tests {
     fn idle_done_and_failed_workers_are_done() {
         for status in [AgentStatus::Idle, AgentStatus::Done, AgentStatus::Error] {
             assert!(
-                workers_done(&[worker(AgentLifecycle::Running, status)]),
+                done(&[worker(AgentLifecycle::Running, status)]),
                 "{status:?}"
             );
         }
@@ -3099,13 +3221,13 @@ mod tests {
     #[test]
     fn a_worker_that_ended_is_done_even_with_a_stale_status() {
         for lifecycle in [AgentLifecycle::Resumable, AgentLifecycle::Stopped] {
-            assert!(workers_done(&[worker(lifecycle, AgentStatus::Working)]));
+            assert!(done(&[worker(lifecycle, AgentStatus::Working)]));
         }
     }
 
     #[test]
     fn one_busy_worker_among_done_ones_is_not_done() {
-        assert!(!workers_done(&[
+        assert!(!done(&[
             worker(AgentLifecycle::Running, AgentStatus::Done),
             worker(AgentLifecycle::Running, AgentStatus::Working),
         ]));
@@ -3114,17 +3236,17 @@ mod tests {
     #[test]
     fn a_watch_is_ready_only_while_the_orchestrator_rests_and_nothing_was_sent() {
         let mut watch = ReviewWatch::default();
-        assert!(!watch.may_be_ready());
+        assert!(!watch.may_be_ready(Instant::now()));
 
         watch.orchestrator_changed(true, false);
-        assert!(watch.may_be_ready());
+        assert!(watch.may_be_ready(Instant::now()));
 
         watch.sent = true;
-        assert!(!watch.may_be_ready());
+        assert!(!watch.may_be_ready(Instant::now()));
 
         watch.sent = false;
         watch.orchestrator_changed(false, false);
-        assert!(!watch.may_be_ready());
+        assert!(!watch.may_be_ready(Instant::now()));
     }
 
     #[test]
@@ -3133,11 +3255,11 @@ mod tests {
 
         watch.orchestrator_changed(true, true);
         watch.orchestrator_changed(true, false);
-        assert!(!watch.may_be_ready());
+        assert!(!watch.may_be_ready(Instant::now()));
 
         watch.orchestrator_changed(false, false);
         watch.orchestrator_changed(true, false);
-        assert!(watch.may_be_ready());
+        assert!(watch.may_be_ready(Instant::now()));
     }
 
     #[test]
@@ -3162,7 +3284,7 @@ mod tests {
 
     #[test]
     fn a_watch_that_waits_for_a_story_is_not_ready() {
-        assert!(!waiting(7).may_be_ready());
+        assert!(!waiting(7).may_be_ready(Instant::now()));
     }
 
     #[test]
@@ -3202,7 +3324,7 @@ mod tests {
         watch.orchestrator_changed(false, false);
         watch.orchestrator_changed(true, false);
 
-        assert!(watch.may_be_ready());
+        assert!(watch.may_be_ready(Instant::now()));
     }
 
     fn claimed(claim: u64) -> ReviewWatch {
@@ -3214,13 +3336,50 @@ mod tests {
         }
     }
 
+    const LATER: Duration = Duration::from_secs(3_600);
+
     #[test]
     fn a_current_claim_is_held() {
         let mut watch = claimed(2);
 
-        assert!(watch.hold(2, 7));
+        assert!(watch.hold(2, 7, Instant::now() + LATER));
         assert_eq!(watch.story, StoryHold::Waiting(7));
         assert!(!watch.sent);
+    }
+
+    #[test]
+    fn a_hold_past_its_deadline_is_ready_while_the_orchestrator_rests() {
+        let mut watch = claimed(2);
+        let now = Instant::now();
+        let deadline = now + SHORT;
+        assert!(watch.hold(2, 7, deadline));
+
+        assert!(!watch.may_be_ready(now));
+        assert!(watch.may_be_ready(deadline));
+    }
+
+    #[test]
+    fn a_timed_out_hold_counts_as_asked_and_forgets_its_deadline() {
+        let mut watch = claimed(2);
+        assert!(watch.hold(2, 7, Instant::now()));
+
+        watch.time_out();
+
+        assert_eq!(watch.story, StoryHold::Asked(7));
+        assert!(!watch.overdue(Instant::now() + LATER));
+    }
+
+    #[test]
+    fn a_hold_waits_for_its_claim_and_fingerprint_until_the_notice_is_sent() {
+        let mut watch = claimed(2);
+        assert!(watch.hold(2, 7, Instant::now()));
+
+        assert!(watch.waits_for(2, 7));
+        assert!(!watch.waits_for(3, 7));
+        assert!(!watch.waits_for(2, 8));
+
+        watch.sent = true;
+        assert!(!watch.waits_for(2, 7));
     }
 
     #[test]
@@ -3228,7 +3387,7 @@ mod tests {
         let mut watch = claimed(2);
 
         assert!(!watch.holds(1));
-        assert!(!watch.hold(1, 7));
+        assert!(!watch.hold(1, 7, Instant::now()));
         assert!(watch.sent);
         assert_eq!(watch.story, StoryHold::NotAsked);
     }
@@ -3239,7 +3398,7 @@ mod tests {
         watch.orchestrator_changed(false, false);
 
         assert!(!watch.holds(2));
-        assert!(!watch.hold(2, 7));
+        assert!(!watch.hold(2, 7, Instant::now()));
         assert_eq!(watch.story, StoryHold::NotAsked);
     }
 
@@ -3437,6 +3596,228 @@ mod tests {
                 }
             })
             .collect()
+    }
+
+    fn set_lifecycle(agents: &Agents, id: AgentId, lifecycle: AgentLifecycle) {
+        agents.update(id, |live| {
+            live.info.lifecycle = lifecycle;
+
+            true
+        });
+    }
+
+    fn register_story_worker(agents: &Agents, task: &TaskInfo, writer: bool) -> AgentInfo {
+        let mut plan = test_plan(AgentKind::ClaudeCode, AgentRole::Worker);
+        plan.story_writer = writer;
+
+        agents
+            .register_asked_by(None, &Place::of_task(task), plan)
+            .expect("register a worker")
+    }
+
+    fn held_ready(agents: &Arc<Agents>, task: &TaskInfo, claim: u64) -> ReviewReady {
+        *lock(&agents.story_wait) = SHORT;
+        let orchestrator = register_in(agents, task, None).expect("register");
+        set_lifecycle(agents, orchestrator.id, AgentLifecycle::Running);
+        let worker = register_story_worker(agents, task, false);
+        set_lifecycle(agents, worker.id, AgentLifecycle::Stopped);
+        let orchestrator = lock(&agents.store)
+            .list_agents(task.id)
+            .expect("list")
+            .into_iter()
+            .find(|agent| agent.role == AgentRole::Orchestrator)
+            .expect("orchestrator");
+        lock(&agents.reviews).insert(
+            task.id,
+            ReviewWatch {
+                resting: true,
+                sent: true,
+                claim,
+                ..ReviewWatch::default()
+            },
+        );
+
+        ReviewReady {
+            task: task.id,
+            orchestrator,
+            name: "Task".to_owned(),
+            claim,
+        }
+    }
+
+    #[test]
+    fn a_hold_without_a_story_after_the_wait_sends_the_ready_notice_once() {
+        let (agents, task, frames) = agents_with_a_client();
+        let ready = held_ready(&agents, &task, 1);
+
+        assert!(agents.hold_review(&ready, 7));
+        assert!(notices(&frames).is_empty());
+        sleep_for(SHORT * 10);
+        let sent = notices(&frames);
+
+        assert_eq!(texts(&sent), [(NoticeKind::ReadyForReview, "Task")]);
+        assert_eq!(agents.story_asked(task.id), Some(7));
+        sleep_for(SHORT * 3);
+        assert!(notices(&frames).is_empty());
+    }
+
+    #[test]
+    fn a_hold_that_was_released_before_the_wait_sends_no_second_notice() {
+        let (agents, task, frames) = agents_with_a_client();
+        let ready = held_ready(&agents, &task, 1);
+        assert!(agents.hold_review(&ready, 7));
+
+        agents.release_hold(&ready, 7);
+        agents.send_ready_notice(&ready);
+        sleep_for(SHORT * 10);
+
+        assert_eq!(notices(&frames).len(), 1);
+    }
+
+    #[test]
+    fn a_hold_of_an_older_claim_sends_nothing_after_the_wait() {
+        let (agents, task, frames) = agents_with_a_client();
+        let ready = held_ready(&agents, &task, 1);
+        assert!(agents.hold_review(&ready, 7));
+
+        lock(&agents.reviews).entry(task.id).or_default().claim = 2;
+        sleep_for(SHORT * 10);
+
+        assert!(notices(&frames).is_empty());
+    }
+
+    fn watch_of(agents: &Agents, task: TaskId) -> MutexGuard<'_, HashMap<TaskId, ReviewWatch>> {
+        let reviews = lock(&agents.reviews);
+        assert!(reviews.contains_key(&task));
+
+        reviews
+    }
+
+    /// A held round with a busy story writer. The orchestrator works.
+    fn held_with_a_busy_writer(agents: &Arc<Agents>, task: &TaskInfo) -> (ReviewReady, AgentInfo) {
+        let ready = held_ready(agents, task, 1);
+        let writer = register_story_worker(agents, task, true);
+        assert!(agents.hold_review(&ready, 7));
+        watch_of(agents, task.id)
+            .get_mut(&task.id)
+            .expect("watch")
+            .orchestrator_changed(false, false);
+
+        (ready, writer)
+    }
+
+    fn orchestrator_rests(agents: &Agents, task: TaskId) {
+        watch_of(agents, task)
+            .get_mut(&task)
+            .expect("watch")
+            .orchestrator_changed(true, false);
+    }
+
+    #[test]
+    fn a_busy_orchestrator_at_the_deadline_gets_the_notice_when_it_rests() {
+        let (agents, task, frames) = agents_with_a_client();
+        held_with_a_busy_writer(&agents, &task);
+
+        sleep_for(SHORT * 10);
+        assert!(notices(&frames).is_empty());
+        orchestrator_rests(&agents, task.id);
+        agents.send_review_if_ready(task.id);
+        sleep_for(SHORT * 5);
+
+        assert_eq!(
+            texts(&notices(&frames)),
+            [(NoticeKind::ReadyForReview, "Task")]
+        );
+    }
+
+    #[test]
+    fn the_timer_sends_the_notice_once_a_busy_orchestrator_rests_after_the_deadline() {
+        let (agents, task, frames) = agents_with_a_client();
+        held_with_a_busy_writer(&agents, &task);
+
+        sleep_for(SHORT * 10);
+        orchestrator_rests(&agents, task.id);
+        sleep_for(SHORT * 10);
+
+        assert_eq!(
+            texts(&notices(&frames)),
+            [(NoticeKind::ReadyForReview, "Task")]
+        );
+        sleep_for(SHORT * 5);
+        assert!(notices(&frames).is_empty());
+    }
+
+    #[test]
+    fn a_hung_story_writer_does_not_block_the_notice_after_the_deadline() {
+        let (agents, task, frames) = agents_with_a_client();
+        let ready = held_ready(&agents, &task, 1);
+        register_story_worker(&agents, &task, true);
+        assert!(agents.hold_review(&ready, 7));
+
+        sleep_for(SHORT * 10);
+
+        assert_eq!(
+            texts(&notices(&frames)),
+            [(NoticeKind::ReadyForReview, "Task")]
+        );
+    }
+
+    #[test]
+    fn a_busy_story_writer_blocks_the_notice_before_the_deadline() {
+        let (agents, task, frames) = agents_with_a_client();
+        let (_, _writer) = held_with_a_busy_writer(&agents, &task);
+        *lock(&agents.story_wait) = Duration::from_secs(3_600);
+        watch_of(&agents, task.id)
+            .get_mut(&task.id)
+            .expect("watch")
+            .deadline = Some(Instant::now() + Duration::from_secs(3_600));
+
+        orchestrator_rests(&agents, task.id);
+        agents.send_review_if_ready(task.id);
+
+        assert!(notices(&frames).is_empty());
+    }
+
+    #[test]
+    fn a_story_posted_before_the_deadline_leaves_no_timeout_notice() {
+        let (agents, task, frames) = agents_with_a_client();
+        let (_, writer) = held_with_a_busy_writer(&agents, &task);
+        *lock(&agents.story_wait) = SHORT * 10;
+        watch_of(&agents, task.id)
+            .get_mut(&task.id)
+            .expect("watch")
+            .deadline = Some(Instant::now() + SHORT * 10);
+
+        set_lifecycle(&agents, writer.id, AgentLifecycle::Stopped);
+        orchestrator_rests(&agents, task.id);
+        agents.send_review_if_ready(task.id);
+        assert_eq!(notices(&frames).len(), 1);
+        sleep_for(SHORT * 20);
+
+        assert!(notices(&frames).is_empty());
+    }
+
+    #[test]
+    fn a_story_ask_is_recorded_once_and_never_over_a_waiting_hold() {
+        let (agents, task, _frames) = agents_with_a_client();
+
+        assert!(agents.mark_story_asked(task.id, 7));
+        assert!(!agents.mark_story_asked(task.id, 7));
+        assert!(agents.mark_story_asked(task.id, 8));
+        lock(&agents.reviews).entry(task.id).or_default().story = StoryHold::Waiting(9);
+
+        assert!(!agents.mark_story_asked(task.id, 10));
+        assert_eq!(agents.story_asked(task.id), Some(9));
+    }
+
+    #[test]
+    fn an_ask_that_could_not_be_sent_can_be_asked_again() {
+        let (agents, task, _frames) = agents_with_a_client();
+        assert!(agents.mark_story_asked(task.id, 7));
+
+        agents.forget_story_ask(task.id, 7);
+
+        assert!(agents.mark_story_asked(task.id, 7));
     }
 
     fn texts(notices: &[Notice]) -> Vec<(NoticeKind, &str)> {

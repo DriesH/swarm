@@ -15,7 +15,7 @@ Each phase ends with a pull request into `main`. A phase is done when every box 
 | 8 | Polish and first release | In progress |
 | 9 | After first release | Not started |
 | 10 | Home and scratches | Not started |
-| 11 | Plan grilling and review stories | Not started |
+| 11 | Plan grilling and review stories | Built; the checks on the real app are left |
 
 ## 0. Plan, design, spikes
 

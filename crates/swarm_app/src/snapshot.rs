@@ -18,6 +18,7 @@ use swarm_protocol::{
     CheckState, CloseCheck, RemoveCheck, ReviewSource, TaskCloseCheck, TaskId as DaemonTaskId,
     Usage, UsageProblem,
 };
+use swarm_ui::AgentStatus;
 use swarm_ui::theme::{self, Appearance};
 
 use crate::close_task::CheckState as DialogCheck;
@@ -455,6 +456,27 @@ fn open_story(workspace: &mut Workspace, page: Page, cx: &mut Context<Workspace>
 }
 
 fn open_review_story(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
+    open_story(workspace, Page::Flow(0), cx);
+}
+
+/// The flow page of a story that is out of date, with every worker done.
+fn open_review_story_stale(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
+    let task = workspace.active_task;
+
+    if let Some(id) = workspace.data.diff_id(task) {
+        let story = crate::review_model::sample_stale_story(id);
+
+        workspace.data.store_story(id, Some(story), &[]);
+    }
+    for agent in workspace
+        .data
+        .agents
+        .iter_mut()
+        .filter(|agent| agent.task == task)
+    {
+        agent.status = AgentStatus::Done;
+    }
+
     open_story(workspace, Page::Flow(0), cx);
 }
 
@@ -1390,6 +1412,16 @@ pub(crate) fn run(directory: PathBuf, cx: &mut App) {
                 Appearance::Light,
                 "review-story-light.png",
                 Some(open_review_story),
+            ),
+            (
+                Appearance::Dark,
+                "review-story-stale.png",
+                Some(open_review_story_stale),
+            ),
+            (
+                Appearance::Light,
+                "review-story-stale-light.png",
+                Some(open_review_story_stale),
             ),
             (
                 Appearance::Dark,

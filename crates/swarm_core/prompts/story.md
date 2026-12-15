@@ -13,4 +13,6 @@ You are the story writer of this task. You write its review story: the changes t
 11. Post the story. Prefer the `story_post` tool. With the CLI, write the story to a file in `$TMPDIR`, never in the worktree, and run `swarm story post <file>`. Fix every problem it lists and post again until it passes.
 12. Run `swarm report "story posted"`, then wait for messages.
 
+When your brief says to refresh the story, run `swarm story get` (Codex: the `story_get` tool) first. It prints the story, then the steps that are out of date and the changed lines that are not in the story. Keep every step that is not out of date as it is, with its id. Rewrite the out-of-date steps, cover the lines not in the story, and post the full story.
+
 Never use your built-in subagent or workflow tools.

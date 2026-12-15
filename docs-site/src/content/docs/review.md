@@ -56,6 +56,9 @@ On Merged, a task can have a story: the code changes told as flows and steps. **
 - All story comments wait as Pending until you press **Request changes**. Replies, **Resolve** and **Delete** work as in Files.
 - A step with a finding has a tag such as **1 finding**. The open step shows the finding above its code, and its lines have a warning tint. **Raise it** opens the comment box with the finding's text. The comment is Pending, so you can edit it first. **Not an issue** folds the finding to one row. **Show** opens it again, and **Undo** takes the mark back.
 - **To decide** on Overview lists the findings you have not raised or dismissed. A finding of a step opens that step. A finding of the story opens in place. **Findings** in the left column opens the next one to decide.
+- A story is out of date when the Merged diff has changed since it was written. A banner under the header shows **Story out of date**, the story's commit and the Merged commit, the steps out of date and the files not in the story. Code that did not change moves to its new lines. A step with a changed line gets an **Out of date** tag and its check resets. A flow with such a step has a dot in the left column.
+- **Not in story** in the left column lists the files with changed lines that no step covers. Click it to see the first one in Files, where its card has a **Not in story** tag.
+- The banner shows **Refresh queued** while agents work. Their next "ready for review" refreshes the story. When all agents are done it shows **Refresh story**, which asks the orchestrator to refresh the story at once. While the story writer runs it shows **Refreshing…**. When the new story arrives, Review stays on the mode you picked.
 - Keys: `j` and `k` go to the next and previous step, `o` opens or closes the step, `v` toggles its check, `[` and `]` go to the previous and next flow.
 
 ## Who changed a file

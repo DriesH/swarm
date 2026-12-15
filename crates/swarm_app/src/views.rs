@@ -1843,6 +1843,8 @@ mod tests {
                     revision: 1,
                     worktree: std::path::PathBuf::new(),
                     branch: "swarm/x".into(),
+                    story_writer: false,
+                    busy: false,
                 });
             }
             cx.notify();

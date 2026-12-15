@@ -26,7 +26,7 @@ use crate::session::Session;
     name = "swarm",
     version,
     about = "Talk to Swarm from an agent terminal",
-    long_about = "Talk to Swarm from an agent terminal.\n\nWhich commands work depends on your role: orchestrators spawn, send, merge, stop, notify, agents, confirm, task rename, pr draft and tile (for their workers); workers ask, report and tile (for themselves); orchestrators start the story writer (story start); workers and orchestrators commit and post review stories (story post, story schema); the Start orchestrator makes tasks; every agent can read, wait, exit and run terminals.\nA text of - is read from stdin."
+    long_about = "Talk to Swarm from an agent terminal.\n\nWhich commands work depends on your role: orchestrators spawn, send, merge, stop, notify, agents, confirm, task rename, pr draft and tile (for their workers); workers ask, report and tile (for themselves); orchestrators start the story writer (story start); workers and orchestrators commit and post review stories (story post, story schema); the story writer reads the story to refresh (story get); the Start orchestrator makes tasks; every agent can read, wait, exit and run terminals.\nA text of - is read from stdin."
 )]
 struct Cli {
     /// Print the raw result as JSON.
@@ -124,8 +124,8 @@ enum Action {
         #[command(subcommand)]
         action: PlanAction,
     },
-    /// Start the story writer (orchestrator), post a review story, or print its JSON Schema
-    /// (worker, orchestrator).
+    /// Start the story writer (orchestrator), post a review story, print its JSON Schema
+    /// (worker, orchestrator), or read the stored story (story writer).
     Story {
         #[command(subcommand)]
         action: StoryAction,
@@ -222,6 +222,9 @@ enum StoryAction {
     },
     /// Print the JSON Schema of a story.
     Schema,
+    /// Print the stored story, its out-of-date steps and the changed lines it leaves out
+    /// (story writer).
+    Get,
 }
 
 #[derive(Subcommand, Debug)]
@@ -476,6 +479,7 @@ impl StoryAction {
         let file = match self {
             Self::Start => return Ok(Command::StoryStart),
             Self::Schema => return Ok(Command::StorySchema),
+            Self::Get => return Ok(Command::StoryGet),
             Self::Post { file } => file,
         };
 
@@ -1134,6 +1138,11 @@ mod tests {
     #[test]
     fn story_start_takes_no_arguments() {
         assert_eq!(command(&["story", "start"], ""), Command::StoryStart);
+    }
+
+    #[test]
+    fn story_get_takes_no_arguments() {
+        assert_eq!(command(&["story", "get"], ""), Command::StoryGet);
     }
 
     #[test]

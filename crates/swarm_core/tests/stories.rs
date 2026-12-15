@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use swarm_core::store::Store;
 use swarm_core::{Projects, StoryPosted};
 use swarm_protocol::{
-    AgentId, CreateTask, DiffHunk, DiffLineKind, FileChange, ReviewSource, StoryStepCode,
-    StoryView, TaskBranch, TaskInfo,
+    AgentId, CreateTask, DiffHunk, DiffLineKind, FileChange, NotInStory, ReviewSource,
+    StoryStepCode, StoryView, TaskBranch, TaskInfo,
 };
 
 static NEXT_FOLDER: AtomicU32 = AtomicU32::new(0);
@@ -708,4 +708,427 @@ fn a_step_whose_code_moves_down_keeps_its_digest() {
     let second = part_view(&setup, 28, 30);
 
     assert_eq!(step(&first, "part").digest, step(&second, "part").digest);
+}
+
+/// A story posted at the first commit of the task: `edit` holds lines 18 to 22 of
+/// `src/a.rs` and `tail` its lines 25 to 30. Line 20 is the only change.
+fn posted_story() -> (Setup, StoryView) {
+    let setup = setup_with(&[("src/a.rs", &base_text())]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let json = steps_story(&[
+        (
+            "edit",
+            serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }]),
+        ),
+        (
+            "tail",
+            serde_json::json!([{ "path": "src/a.rs", "lines": [25, 30] }]),
+        ),
+    ]);
+    let view = view_of(&setup, &json);
+
+    (setup, view)
+}
+
+fn current_view(setup: &Setup) -> StoryView {
+    setup
+        .projects
+        .story_view(setup.task.id)
+        .expect("view")
+        .expect("story")
+}
+
+fn range_of(view: &StoryView, id: &str) -> Option<(u32, u32)> {
+    step(view, id).blocks[0].lines
+}
+
+fn not_in_story(path: &str, lines: &[(u32, u32)]) -> NotInStory {
+    NotInStory {
+        path: path.to_owned(),
+        lines: lines.to_vec(),
+    }
+}
+
+#[test]
+fn a_story_at_the_head_has_nothing_stale_and_nothing_left_out() {
+    let (setup, view) = posted_story();
+
+    assert_eq!(view.head, view.commit);
+    assert_eq!(
+        view.head,
+        git_in(&setup.task.worktree, &["rev-parse", "HEAD"])
+    );
+    assert!(view.steps.iter().all(|step| !step.stale));
+    assert_eq!(view.not_in_story, Vec::new());
+}
+
+#[test]
+fn an_edit_above_a_step_moves_its_range_and_keeps_its_digest() {
+    let (setup, before) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l2\n", "l2\nnew\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert_eq!(after.commit, before.commit);
+    assert_ne!(after.head, after.commit);
+    assert_eq!(range_of(&after, "edit"), Some((19, 23)));
+    assert_eq!(range_of(&after, "tail"), Some((26, 31)));
+    assert!(after.steps.iter().all(|step| !step.stale));
+    assert_eq!(step(&after, "edit").digest, step(&before, "edit").digest);
+    assert_eq!(step(&after, "tail").digest, step(&before, "tail").digest);
+}
+
+#[test]
+fn a_finding_range_moves_with_an_edit_above_it() {
+    let setup = setup_with(&[("src/a.rs", &base_text())]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let mut story: serde_json::Value = serde_json::from_str(&steps_story(&[(
+        "edit",
+        serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }]),
+    )]))
+    .expect("json");
+    story["findings"] = serde_json::json!([{
+        "id": "odd",
+        "title": "Odd",
+        "body": "Looks odd.",
+        "step": "edit",
+        "code": [{ "path": "src/a.rs", "lines": [19, 21] }]
+    }]);
+    let before = view_of(&setup, &story.to_string());
+
+    setup.commit_file(
+        "src/a.rs",
+        &base_text()
+            .replace("l20\n", "X20\n")
+            .replace("l2\n", "l2\nnew\n"),
+    );
+    let after = current_view(&setup);
+
+    assert_eq!(before.findings[0].code[0].lines, Some([19, 21]));
+    assert_eq!(after.findings[0].id, "odd");
+    assert_eq!(after.findings[0].code[0].lines, Some([20, 22]));
+}
+
+#[test]
+fn an_edit_inside_a_range_makes_the_step_stale_with_a_new_digest() {
+    let (setup, before) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l19\n", "Z19\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "edit").stale);
+    assert_ne!(step(&after, "edit").digest, step(&before, "edit").digest);
+    assert!(!step(&after, "tail").stale);
+    assert_eq!(range_of(&after, "edit"), Some((18, 22)));
+}
+
+#[test]
+fn an_insertion_between_the_ends_of_a_range_makes_the_step_stale() {
+    let (setup, before) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l27\n", "l27\ninserted\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "tail").stale);
+    assert_eq!(range_of(&after, "tail"), Some((25, 31)));
+    assert_ne!(step(&after, "tail").digest, step(&before, "tail").digest);
+    assert!(!step(&after, "edit").stale);
+}
+
+#[test]
+fn an_insertion_right_after_the_last_line_of_a_range_is_not_stale() {
+    let (setup, _) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l22\n", "l22\ninserted\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(!step(&after, "edit").stale);
+    assert_eq!(range_of(&after, "tail"), Some((26, 31)));
+}
+
+#[test]
+fn a_deleted_file_makes_its_step_stale() {
+    let setup = setup_with(&[("src/a.rs", &base_text()), ("src/b.rs", "one\ntwo\n")]);
+    setup.commit_file("src/b.rs", "one\nchanged\n");
+    let json = steps_story(&[(
+        "gone",
+        serde_json::json!([{ "path": "src/b.rs", "lines": [1, 2] }]),
+    )]);
+    view_of(&setup, &json);
+
+    git_in(&setup.task.worktree, &["rm", "-q", "src/b.rs"]);
+    git_in(&setup.task.worktree, &["commit", "-q", "-m", "remove"]);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "gone").stale);
+}
+
+#[test]
+fn a_whole_file_ref_to_a_changed_file_is_stale() {
+    let setup = setup_with(&[("src/a.rs", &base_text())]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let json = steps_story(&[("all", serde_json::json!([{ "path": "src/a.rs" }]))]);
+    let before = view_of(&setup, &json);
+
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "Y20\n"));
+    let after = current_view(&setup);
+
+    assert!(step(&after, "all").stale);
+    assert_ne!(step(&after, "all").digest, step(&before, "all").digest);
+}
+
+#[test]
+fn a_whole_file_ref_to_an_untouched_file_is_not_stale() {
+    let setup = setup_with(&[("src/a.rs", &base_text())]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let json = steps_story(&[("all", serde_json::json!([{ "path": "src/a.rs" }]))]);
+    view_of(&setup, &json);
+
+    setup.commit_file("src/other.rs", "x\n");
+    let after = current_view(&setup);
+
+    assert!(!step(&after, "all").stale);
+}
+
+#[test]
+fn added_lines_no_step_covers_are_not_in_the_story() {
+    let (setup, _) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l2\n", "l2\nnew\n");
+
+    setup.commit_file("src/a.rs", &text);
+
+    assert_eq!(
+        current_view(&setup).not_in_story,
+        [not_in_story("src/a.rs", &[(3, 3)])]
+    );
+}
+
+#[test]
+fn a_deletion_no_step_covers_is_not_in_the_story_at_its_anchor() {
+    let (setup, _) = posted_story();
+    let text = base_text().replace("l20\n", "X20\n").replace("l10\n", "");
+
+    setup.commit_file("src/a.rs", &text);
+
+    assert_eq!(
+        current_view(&setup).not_in_story,
+        [not_in_story("src/a.rs", &[(10, 10)])]
+    );
+}
+
+#[test]
+fn a_new_file_is_not_in_the_story() {
+    let (setup, _) = posted_story();
+
+    setup.commit_file("src/c.rs", "x\ny\n");
+
+    assert_eq!(
+        current_view(&setup).not_in_story,
+        [not_in_story("src/c.rs", &[(1, 2)])]
+    );
+}
+
+#[test]
+fn a_deleted_file_no_step_covers_is_not_in_the_story_as_a_whole_file() {
+    let setup = setup_with(&[("src/a.rs", &base_text()), ("src/b.rs", "one\n")]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let json = steps_story(&[(
+        "edit",
+        serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }]),
+    )]);
+    view_of(&setup, &json);
+
+    git_in(&setup.task.worktree, &["rm", "-q", "src/b.rs"]);
+    git_in(&setup.task.worktree, &["commit", "-q", "-m", "remove"]);
+
+    assert_eq!(
+        current_view(&setup).not_in_story,
+        [not_in_story("src/b.rs", &[])]
+    );
+}
+
+#[test]
+fn lines_in_an_other_entry_are_not_in_the_story() {
+    let setup = setup_with(&[("src/a.rs", &base_text()), ("Cargo.lock", "a\n")]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    setup.commit_file("Cargo.lock", "b\n");
+    let mut story: serde_json::Value = serde_json::from_str(&steps_story(&[(
+        "edit",
+        serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }]),
+    )]))
+    .expect("json");
+    story["other"] = serde_json::json!([{ "path": "Cargo.lock", "reason": "Lock file" }]);
+    view_of(&setup, &story.to_string());
+
+    setup.commit_file("Cargo.lock", "c\nd\n");
+
+    assert_eq!(current_view(&setup).not_in_story, Vec::new());
+}
+
+#[test]
+fn replacing_lines_across_the_end_of_a_range_is_stale_and_covers_the_new_lines() {
+    let (setup, _) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l21\nl22\nl23\n", "Y21\nY22\nY23\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "edit").stale);
+    assert_eq!(range_of(&after, "edit"), Some((18, 23)));
+    assert_eq!(after.not_in_story, Vec::new());
+}
+
+#[test]
+fn replacing_lines_across_the_start_of_a_range_is_stale_and_covers_the_new_lines() {
+    let (setup, _) = posted_story();
+    let text = base_text()
+        .replace("l20\n", "X20\n")
+        .replace("l16\nl17\nl18\n", "Y16\nY17\nY18\n");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "edit").stale);
+    assert_eq!(range_of(&after, "edit"), Some((16, 22)));
+    assert_eq!(after.not_in_story, Vec::new());
+}
+
+#[test]
+fn a_deletion_right_above_a_range_makes_the_step_stale() {
+    let (setup, _) = posted_story();
+    let text = base_text().replace("l20\n", "X20\n").replace("l17\n", "");
+
+    setup.commit_file("src/a.rs", &text);
+    let after = current_view(&setup);
+
+    assert!(step(&after, "edit").stale);
+    assert_eq!(after.not_in_story, Vec::new());
+}
+
+#[test]
+fn a_deletion_at_the_end_of_the_file_right_after_a_range_makes_the_step_stale() {
+    let setup = setup_with(&[("src/a.rs", &base_text())]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    let json = steps_story(&[
+        (
+            "edit",
+            serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }, { "path": "src/a.rs", "lines": [30, 30] }]),
+        ),
+        (
+            "tail",
+            serde_json::json!([{ "path": "src/a.rs", "lines": [25, 29] }]),
+        ),
+    ]);
+    view_of(&setup, &json);
+
+    setup.commit_file(
+        "src/a.rs",
+        &base_text().replace("l20\n", "X20\n").replace("l30\n", ""),
+    );
+    let after = current_view(&setup);
+
+    assert!(step(&after, "tail").stale);
+}
+
+/// A story posted with the step `part` for `src/a.rs` 18 to 22 and an `other` entry for
+/// `Cargo.lock`, which the task changed.
+fn story_with_other() -> Setup {
+    let setup = setup_with(&[("src/a.rs", &base_text()), ("Cargo.lock", "a\n")]);
+    setup.commit_file("src/a.rs", &base_text().replace("l20\n", "X20\n"));
+    setup.commit_file("Cargo.lock", "b\n");
+    let mut story: serde_json::Value = serde_json::from_str(&steps_story(&[(
+        "edit",
+        serde_json::json!([{ "path": "src/a.rs", "lines": [18, 22] }]),
+    )]))
+    .expect("json");
+    story["other"] = serde_json::json!([{ "path": "Cargo.lock", "reason": "Lock file" }]);
+    view_of(&setup, &story.to_string());
+
+    setup
+}
+
+#[test]
+fn a_story_with_nothing_stale_and_nothing_left_out_is_kept_as_current() {
+    let setup = story_with_other();
+    setup
+        .projects
+        .set_story_mark(setup.task.id, "edit", 5, true)
+        .expect("mark");
+    setup.commit_file("Cargo.lock", "c\nd\n");
+
+    let kept = setup
+        .projects
+        .keep_story_current(setup.task.id)
+        .expect("keep");
+    let view = current_view(&setup);
+
+    assert!(kept);
+    assert_eq!(view.commit, view.head);
+    assert_eq!(
+        view.fingerprint,
+        setup
+            .projects
+            .task_diff(setup.task.id, ReviewSource::Merged)
+            .expect("diff")
+            .fingerprint
+    );
+    assert_eq!(view.marks.len(), 1);
+}
+
+#[test]
+fn a_story_with_a_stale_step_is_not_kept() {
+    let setup = story_with_other();
+    setup.commit_file(
+        "src/a.rs",
+        &base_text()
+            .replace("l20\n", "X20\n")
+            .replace("l19\n", "Z19\n"),
+    );
+
+    let kept = setup
+        .projects
+        .keep_story_current(setup.task.id)
+        .expect("keep");
+
+    assert!(!kept);
+    assert_ne!(current_view(&setup).commit, current_view(&setup).head);
+}
+
+#[test]
+fn a_story_with_lines_not_in_it_is_not_kept() {
+    let setup = story_with_other();
+    setup.commit_file("src/c.rs", "x\n");
+
+    let kept = setup
+        .projects
+        .keep_story_current(setup.task.id)
+        .expect("keep");
+
+    assert!(!kept);
+}
+
+#[test]
+fn a_deletion_right_after_a_range_that_is_not_at_the_end_of_the_file_is_not_stale() {
+    let (setup, _) = posted_story();
+    let text = base_text().replace("l20\n", "X20\n").replace("l23\n", "");
+
+    setup.commit_file("src/a.rs", &text);
+
+    assert!(!step(&current_view(&setup), "edit").stale);
 }

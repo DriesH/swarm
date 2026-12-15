@@ -821,6 +821,7 @@ fn agent_info(status: AgentStatus) -> AgentInfo {
         created_at: 1_000,
         started_at: Some(2_000),
         ended_at: None,
+        story_writer: false,
     }
 }
 

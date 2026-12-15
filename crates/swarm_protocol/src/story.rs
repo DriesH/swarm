@@ -6,6 +6,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::NotInStory;
+
 /// The largest story JSON, in bytes.
 pub const STORY_BYTES: usize = 1 << 20;
 
@@ -81,12 +83,12 @@ pub struct Step {
 }
 
 /// A path and an inclusive line range on the new side. Without `lines` it is the whole
-/// file.
+/// file. It travels in binary frames, so no field may be skipped when written.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CodeRef {
     pub path: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub lines: Option<[u32; 2]>,
 }
 
@@ -202,6 +204,81 @@ fn step_schema() -> Value {
             }
         }
     })
+}
+
+/// What `story get` answers: the stored story and what is out of date in it.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct StoryGot {
+    pub story: Value,
+    /// The ids of the stale steps.
+    pub out_of_date: Vec<String>,
+    pub not_in_story: Vec<NotInStory>,
+}
+
+/// The line `Out of date: …` of a refresh. `budget` cuts the list, so a line stays short;
+/// `None` keeps every item.
+pub fn out_of_date_line(steps: &[String], budget: Option<usize>) -> String {
+    format!(
+        "Out of date: {}",
+        joined(
+            steps.iter().cloned(),
+            budget.map(|bytes| bytes.saturating_sub(13))
+        )
+    )
+}
+
+/// The line `Not in story: …` of a refresh: `"path":a-b` for a range and `"path"` for
+/// a whole file.
+pub fn not_in_story_line(files: &[NotInStory], budget: Option<usize>) -> String {
+    let items = files.iter().flat_map(|file| {
+        let path = &file.path;
+        let items: Vec<String> = if file.lines.is_empty() {
+            vec![format!("\"{path}\"")]
+        } else {
+            file.lines
+                .iter()
+                .map(|(first, last)| format!("\"{path}\":{first}-{last}"))
+                .collect()
+        };
+
+        items
+    });
+
+    format!(
+        "Not in story: {}",
+        joined(items, budget.map(|bytes| bytes.saturating_sub(14)))
+    )
+}
+
+/// The items joined by `, `, or `none`. A list over `budget` bytes ends in `, …`.
+fn joined(items: impl IntoIterator<Item = String>, budget: Option<usize>) -> String {
+    const CUT: &str = ", …";
+
+    let mut text = String::new();
+    let mut items = items.into_iter().peekable();
+    if items.peek().is_none() {
+        return "none".to_owned();
+    }
+
+    while let Some(item) = items.next() {
+        let separator = if text.is_empty() { "" } else { ", " };
+        let used = text.len() + separator.len() + item.len();
+        let room = budget.is_none_or(|budget| {
+            let reserve = if items.peek().is_some() { CUT.len() } else { 0 };
+
+            used + reserve <= budget
+        });
+
+        if !room {
+            text.push_str(if text.is_empty() { "…" } else { CUT });
+
+            return text;
+        }
+        text.push_str(separator);
+        text.push_str(&item);
+    }
+
+    text
 }
 
 /// The JSON Schema of [`Story`]. Written by hand, and a test keeps it in step with the
@@ -442,5 +519,43 @@ mod tests {
 
             assert_eq!(needed, listed, "{pointer}");
         }
+    }
+
+    #[test]
+    fn the_out_of_date_line_lists_the_ids_or_none() {
+        let ids = ["a".to_owned(), "b".to_owned()];
+
+        assert_eq!(out_of_date_line(&ids, None), "Out of date: a, b");
+        assert_eq!(out_of_date_line(&[], None), "Out of date: none");
+    }
+
+    #[test]
+    fn the_not_in_story_line_names_ranges_and_whole_files() {
+        let files = [
+            NotInStory {
+                path: "a.rs".to_owned(),
+                lines: vec![(3, 5), (9, 9)],
+            },
+            NotInStory {
+                path: "b.rs".to_owned(),
+                lines: Vec::new(),
+            },
+        ];
+
+        assert_eq!(
+            not_in_story_line(&files, None),
+            "Not in story: \"a.rs\":3-5, \"a.rs\":9-9, \"b.rs\""
+        );
+        assert_eq!(not_in_story_line(&[], None), "Not in story: none");
+    }
+
+    #[test]
+    fn a_list_over_its_budget_ends_in_an_ellipsis() {
+        let ids: Vec<String> = (0..100).map(|number| format!("step-{number}")).collect();
+
+        let line = out_of_date_line(&ids, Some(60));
+
+        assert!(line.len() <= 60, "{line}");
+        assert!(line.ends_with(", …"), "{line}");
     }
 }

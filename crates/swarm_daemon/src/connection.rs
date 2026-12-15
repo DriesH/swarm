@@ -25,7 +25,7 @@ use crate::hub::{CREATE_HISTORY_LINES, ClientSink, Frame, Hub, QUEUE_FRAMES};
 use crate::peer_signature::{self, AuditToken};
 use crate::pull_requests::{self, NewRequest};
 use crate::usage::configured_command;
-use crate::{Services, comments, stats, task_files, tasks};
+use crate::{Services, comments, stats, stories, task_files, tasks};
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -317,6 +317,7 @@ fn handle(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Request) {
         | Request::CloseTask { .. }) => handle_review(services, sink, request),
         request @ (Request::TaskStory { .. }
         | Request::SetStoryMark { .. }
+        | Request::RefreshStory { .. }
         | Request::SetFindingDismissed { .. }) => {
             handle_story(services, sink, request);
         }
@@ -1063,6 +1064,13 @@ fn handle_story(services: &Arc<Services>, sink: &Arc<ClientSink>, request: Reque
                 let saved = projects.set_story_mark(task, &step, digest, reviewed);
 
                 done_or_error(sink, call, saved.map_err(Into::into));
+            });
+        }
+        Request::RefreshStory { call, task } => {
+            let services = Arc::clone(services);
+
+            run_slow(sink, "refresh-story", call, move |sink| {
+                done_or_error(sink, call, stories::refresh(&services, task));
             });
         }
         Request::SetFindingDismissed {
