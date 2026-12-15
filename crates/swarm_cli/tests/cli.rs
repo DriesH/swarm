@@ -454,6 +454,7 @@ fn the_mcp_server_lists_the_tools_of_the_role_over_stdio() {
             "wait",
             "story_post",
             "story_schema",
+            "story_get",
             "tile_grow",
             "tile_shrink",
             "terminal_spawn",

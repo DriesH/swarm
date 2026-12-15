@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use swarm_protocol::story::{CodeRef, Finding, Step, Story};
-use swarm_protocol::{ReviewComment, StoryMark, StoryStepCode, StoryView, TaskId};
+use swarm_protocol::{NotInStory, ReviewComment, StoryMark, StoryStepCode, StoryView, TaskId};
 
 /// Where the stories of the tasks stand against the daemon's copy.
 #[derive(Clone, Debug, Default)]
@@ -24,6 +24,17 @@ pub(crate) struct StorySync {
     queued: HashMap<TaskId, Vec<PendingSave>>,
     /// The change each task has on its way to the daemon. One save runs per task.
     sending: HashMap<TaskId, PendingSave>,
+}
+
+/// Where the refresh of a story that is out of date stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Refresh {
+    /// Agents work. Their next "ready for review" refreshes the story.
+    Queued,
+    /// All agents are done: the user can start the refresh.
+    Ready,
+    /// The story writer works.
+    Running,
 }
 
 /// A check the user made that the daemon may not hold yet.
@@ -153,6 +164,18 @@ impl StorySync {
     pub(crate) fn is_reading(&self, task: TaskId) -> bool {
         self.asked.contains(&task) && !self.loaded.contains(&task)
     }
+
+    /// The daemon's story may differ from the one read. `true` when a new read can start
+    /// now; a read on its way reads once more when it ends. A story never read stays so.
+    pub(crate) fn changed(&mut self, task: TaskId) -> bool {
+        if self.is_reading(task) {
+            self.again.insert(task);
+
+            return false;
+        }
+
+        self.loaded.contains(&task)
+    }
 }
 
 /// A posted story, parsed, with the code of its steps, ready to draw.
@@ -172,6 +195,8 @@ pub(crate) struct StoryModel {
     story_findings: Vec<usize>,
     /// The new-side line ranges of the findings on each block of each step.
     finding_lines: Vec<Vec<Vec<(u32, u32)>>>,
+    /// The code refs of each finding at the Merged head, parallel to `story.findings`.
+    finding_codes: Vec<Vec<CodeRef>>,
     decisions: Decisions,
 }
 
@@ -285,8 +310,10 @@ impl StoryModel {
             step_findings,
             story_findings,
             finding_lines: Vec::new(),
+            finding_codes: Vec::new(),
             decisions: Decisions::default(),
         };
+        model.finding_codes = model.mapped_finding_codes();
         model.set_marks(marks);
         model.finding_lines = (0..model.steps.len())
             .map(|step| {
@@ -382,6 +409,9 @@ impl StoryModel {
         }
         if open {
             label.push_str(", open");
+        }
+        if code.stale {
+            label.push_str(", out of date");
         }
 
         label
@@ -522,10 +552,30 @@ impl StoryModel {
         )
     }
 
+    /// The code refs of a finding at the Merged head. A finding the daemon sent no refs
+    /// for keeps the refs it was posted with.
+    pub(crate) fn finding_code(&self, index: usize) -> &[CodeRef] {
+        self.finding_codes.get(index).map_or(&[], Vec::as_slice)
+    }
+
+    fn mapped_finding_codes(&self) -> Vec<Vec<CodeRef>> {
+        self.story
+            .findings
+            .iter()
+            .map(|finding| {
+                self.view
+                    .findings
+                    .iter()
+                    .find(|mapped| mapped.id == finding.id)
+                    .map_or_else(|| finding.code.clone(), |mapped| mapped.code.clone())
+            })
+            .collect()
+    }
+
     /// "lines 12\u{2013}18" from the first ref of a finding that has lines; the path when
     /// that ref is a whole file; `None` without refs.
     pub(crate) fn finding_range(&self, index: usize) -> Option<String> {
-        let refs = &self.finding(index)?.code;
+        let refs = self.finding_code(index);
         let with_lines = refs.iter().find_map(|code| code.lines);
 
         if let Some([first, last]) = with_lines {
@@ -559,9 +609,8 @@ impl StoryModel {
 
         self.findings_of(step)
             .iter()
-            .filter_map(|index| self.finding(*index))
-            .flat_map(|finding| &finding.code)
-            .filter(|code: &&CodeRef| code.path == path)
+            .flat_map(|index| self.finding_code(*index))
+            .filter(|code| code.path == path)
             .map(|code| {
                 code.lines
                     .map_or((1, u32::MAX), |[first, last]| (first, last))
@@ -586,7 +635,13 @@ impl StoryModel {
             .get(flow)
             .map_or("", |data| data.title.as_str());
 
-        format!("{title}, {done} of {size} reviewed")
+        let stale = if self.flow_has_stale(flow) {
+            ", out of date"
+        } else {
+            ""
+        };
+
+        format!("{title}, {done} of {size} reviewed{stale}")
     }
 
     /// The steps of a flow in the order of the flow map: by lane, then by step. A step's
@@ -657,6 +712,35 @@ impl StoryModel {
         merged_fingerprint == Some(self.view.fingerprint)
     }
 
+    /// A line of the step's code changed since the story's commit.
+    pub(crate) fn is_stale(&self, index: usize) -> bool {
+        self.code(index).is_some_and(|code| code.stale)
+    }
+
+    /// The steps that are out of date.
+    pub(crate) fn stale_count(&self) -> usize {
+        self.view.steps.iter().filter(|code| code.stale).count()
+    }
+
+    /// The flow has a step that is out of date.
+    pub(crate) fn flow_has_stale(&self, flow: usize) -> bool {
+        self.flow_steps(flow).any(|step| self.is_stale(step))
+    }
+
+    /// The files with changed lines that no step and no other change covers.
+    pub(crate) fn not_in_story_files(&self) -> &[NotInStory] {
+        &self.view.not_in_story
+    }
+
+    /// The tag of a file that the story leaves out.
+    pub(crate) fn not_in_story_reason(&self, path: &str) -> Option<&'static str> {
+        self.view
+            .not_in_story
+            .iter()
+            .any(|file| file.path == path)
+            .then_some("Not in story")
+    }
+
     /// The steps of a flow, as indexes into `steps`.
     pub(crate) fn flow_steps(&self, flow: usize) -> Range<usize> {
         self.flows
@@ -690,6 +774,13 @@ impl StoryModel {
         commit.get(..7).unwrap_or(commit)
     }
 
+    /// The first seven characters of the commit the code is shown at.
+    pub(crate) fn short_head(&self) -> &str {
+        let head = self.view.head.as_str();
+
+        head.get(..7).unwrap_or(head)
+    }
+
     /// The number of distinct paths over all blocks and `other`.
     pub(crate) fn file_count(&self) -> usize {
         let blocks = self
@@ -716,8 +807,8 @@ fn covers(have: Option<(u32, u32)>, want: Option<(u32, u32)>) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use swarm_protocol::StoryBlock;
     use swarm_protocol::story::{CodeRef, Flow, Lane, OtherChange};
+    use swarm_protocol::{FindingCode, StoryBlock};
 
     use super::*;
 
@@ -755,6 +846,7 @@ mod tests {
             id: id.to_owned(),
             digest,
             changed,
+            stale: false,
             blocks: vec![StoryBlock {
                 path: path.to_owned(),
                 lines,
@@ -821,9 +913,19 @@ mod tests {
             ],
         };
 
+        let findings = story
+            .findings
+            .iter()
+            .map(|finding| FindingCode {
+                id: finding.id.clone(),
+                code: finding.code.clone(),
+            })
+            .collect();
+
         Rc::new(StoryView {
             task: TaskId(1),
             commit: "abc".to_owned(),
+            head: "abc".to_owned(),
             fingerprint: 0x22,
             json: serde_json::to_string(&story).expect("the story serializes"),
             posted_at: 0,
@@ -834,6 +936,8 @@ mod tests {
                 code("b1", 4, true, "a.rs", Some((12, 15))),
                 code("b2", 5, true, "b.rs", Some((5, 8))),
             ],
+            not_in_story: Vec::new(),
+            findings,
             marks: Vec::new(),
             dismissed: Vec::new(),
         })
@@ -1430,6 +1534,122 @@ mod tests {
         assert_eq!(first, Some(save("a1", true)));
         assert_eq!(blocked, None);
         assert_eq!(second, Some(dismissal("x1", true).into()));
+    }
+
+    /// The model of the test story with the steps `stale` out of date and files left out.
+    fn stale_model(stale: &[&str], left_out: &[&str]) -> StoryModel {
+        let mut view = (*view()).clone();
+
+        view.head = "def4567890".to_owned();
+        for code in &mut view.steps {
+            code.stale = stale.contains(&code.id.as_str());
+        }
+        view.not_in_story = left_out
+            .iter()
+            .map(|path| NotInStory {
+                path: (*path).to_owned(),
+                lines: vec![(1, 2)],
+            })
+            .collect();
+
+        StoryModel::new(Rc::new(view), &marks()).expect("the story matches")
+    }
+
+    #[test]
+    fn a_step_is_stale_when_its_code_says_so() {
+        let model = stale_model(&["a2"], &[]);
+
+        assert!(model.is_stale(1));
+        assert!(!model.is_stale(0));
+        assert!(!model.is_stale(9));
+    }
+
+    #[test]
+    fn the_stale_steps_are_counted_over_every_flow() {
+        assert_eq!(stale_model(&["a2", "b1"], &[]).stale_count(), 2);
+        assert_eq!(model().stale_count(), 0);
+    }
+
+    #[test]
+    fn a_flow_has_stale_when_one_of_its_steps_is() {
+        let model = stale_model(&["b1"], &[]);
+
+        assert!(!model.flow_has_stale(0));
+        assert!(model.flow_has_stale(1));
+        assert!(!model.flow_has_stale(7));
+    }
+
+    #[test]
+    fn a_stale_step_label_ends_with_out_of_date() {
+        let model = stale_model(&["a3"], &[]);
+
+        assert_eq!(
+            model.step_label(2, true),
+            "Step 3 of 3, Title of a3, Store, unchanged, not reviewed, open, out of date"
+        );
+        assert!(!model.step_label(0, false).ends_with("out of date"));
+    }
+
+    #[test]
+    fn a_flow_label_with_a_stale_step_ends_with_out_of_date() {
+        let model = stale_model(&["a1"], &[]);
+
+        assert_eq!(model.flow_label(0), "A, 1 of 3 reviewed, out of date");
+        assert_eq!(model.flow_label(1), "B, 0 of 2 reviewed");
+    }
+
+    #[test]
+    fn a_file_left_out_of_the_story_has_the_not_in_story_reason() {
+        let model = stale_model(&[], &["d.rs", "e.rs"]);
+
+        assert_eq!(model.not_in_story_files().len(), 2);
+        assert_eq!(model.not_in_story_reason("e.rs"), Some("Not in story"));
+        assert_eq!(model.not_in_story_reason("a.rs"), None);
+    }
+
+    #[test]
+    fn the_short_head_is_seven_characters() {
+        assert_eq!(stale_model(&[], &[]).short_head(), "def4567");
+    }
+
+    #[test]
+    fn finding_refs_come_from_the_ones_the_daemon_mapped() {
+        let mut view = (*view()).clone();
+        view.findings[2].code[0].lines = Some([20, 22]);
+        let model = StoryModel::new(Rc::new(view), &[]).expect("the story matches");
+
+        assert_eq!(
+            model.finding_range(2).as_deref(),
+            Some("lines 20\u{2013}22")
+        );
+        assert_eq!(model.finding_lines(0, 0), [(20, 22), (1, u32::MAX)]);
+    }
+
+    #[test]
+    fn a_new_merged_diff_reads_a_loaded_story_again() {
+        let mut sync = StorySync::default();
+        sync.asked.insert(TaskId(1));
+        sync.loaded.insert(TaskId(1));
+
+        assert!(sync.changed(TaskId(1)));
+        assert!(!sync.again.contains(&TaskId(1)));
+    }
+
+    #[test]
+    fn a_new_merged_diff_during_a_read_queues_one_more_read() {
+        let mut sync = StorySync::default();
+        sync.asked.insert(TaskId(1));
+
+        assert!(!sync.changed(TaskId(1)));
+        assert!(sync.again.contains(&TaskId(1)));
+    }
+
+    #[test]
+    fn a_new_merged_diff_does_not_read_a_story_nobody_asked_for() {
+        let mut sync = StorySync::default();
+
+        assert!(!sync.changed(TaskId(1)));
+        assert!(sync.again.is_empty());
     }
 
     fn comment_with(finding: Option<&str>) -> ReviewComment {

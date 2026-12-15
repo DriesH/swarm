@@ -100,6 +100,9 @@ pub enum Call {
     StoryPost { json: String },
     /// Any agent of a task: the JSON Schema of a story.
     StorySchema,
+    /// Story writer: the stored story as JSON, then its out-of-date steps and the changed
+    /// lines it leaves out.
+    StoryGet,
     /// Claude Code agent: the rate limits from its status line input. Returns nothing.
     RateLimits { windows: Vec<UsageWindow> },
 
@@ -177,6 +180,7 @@ pub const HARNESS_CALLS: &[(&str, &str)] = &[
     ("story_start", "story start"),
     ("story_post", "story post"),
     ("story_schema", "story schema"),
+    ("story_get", "story get"),
     ("tile_grow", "tile grow"),
     ("tile_shrink", "tile shrink"),
     ("task_create", "task create"),

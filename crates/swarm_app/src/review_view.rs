@@ -40,7 +40,7 @@ use crate::review_model::{
 };
 #[cfg(test)]
 use crate::story_model::StoryModel;
-use crate::story_model::{PendingDismissal, PendingMark, PendingSave};
+use crate::story_model::{PendingDismissal, PendingMark, PendingSave, Refresh};
 use crate::workspace::{View, Workspace};
 use swarm_ui::a11y::accessible;
 
@@ -113,6 +113,8 @@ pub(crate) struct ReviewInput {
     pub story_dismissed: Rc<[String]>,
     /// The story read finished, with a story or without: Story and Files can be chosen.
     pub story_read: bool,
+    /// Where the refresh of an out-of-date story stands.
+    pub story_refresh: Refresh,
 }
 
 impl ReviewInput {
@@ -1177,6 +1179,7 @@ impl Render for ReviewView {
                     .min_w_0()
                     .h_full()
                     .child(self.header_bar(&input, &colors, cx))
+                    .children(self.story_banner(&input, &colors))
                     .child(body),
             )
             .into_any_element()
@@ -1886,6 +1889,7 @@ impl ReviewView {
         let fold = data.fold.map(fold_label);
         let comments = self.open_counts.get(file).copied().unwrap_or(0);
         let other = self.story_other_reason(&info.path, diff.source);
+        let not_in_story = self.story_not_in_story(&info.path, diff.source);
 
         let summary = header_label(
             &info.path,
@@ -2040,6 +2044,14 @@ impl ReviewView {
                     .debug_selector(|| format!("review-other-{file}"))
                     .child(Tag::new(reason))
             }))
+            .when(not_in_story, |header| {
+                header.child(
+                    div()
+                        .id(("review-not-in-story", file))
+                        .debug_selector(|| format!("review-not-in-story-{file}"))
+                        .child(Tag::new("Not in story").tone(TagTone::Warn)),
+                )
+            })
             .child(div().flex_1())
             .children(error.map(|message| {
                 div()
@@ -2841,13 +2853,76 @@ impl Workspace {
         self.story_sync.failed.remove(&id);
         self.forget_comment_listing();
 
-        if self.story_sync.is_reading(id) {
-            self.story_sync.again.insert(id);
-        } else if self.story_sync.loaded.contains(&id) {
+        if self.story_sync.changed(id) {
             self.reload_story(id, cx);
         }
 
         cx.notify();
+    }
+
+    /// The Merged diff of a task changed to `head`. The daemon maps the story to the new
+    /// head each time it is read, so a story read at another head is read again.
+    pub(crate) fn merged_diff_changed(
+        &mut self,
+        id: swarm_protocol::TaskId,
+        head: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let outdated = self
+            .data
+            .stories
+            .get(&id)
+            .is_some_and(|story| story.head != head);
+
+        if outdated && self.story_sync.changed(id) {
+            self.reload_story(id, cx);
+        }
+    }
+
+    /// Asks the orchestrator to start the story writer for a story that is out of date.
+    /// A refusal shows like the other Review errors.
+    pub(crate) fn refresh_story(&mut self, task: TaskId, cx: &mut Context<Self>) {
+        let Some(id) = self.data.diff_id(task) else {
+            return;
+        };
+
+        if self.data.story_refreshing.contains(&task) {
+            return;
+        }
+
+        self.review_error = None;
+
+        let Some(client) = self.daemon.clone() else {
+            if self.source != crate::workspace::DataSource::Sample {
+                self.review_error = Some((task, "Not connected".into()));
+            }
+
+            cx.notify();
+            return;
+        };
+
+        self.data.story_refreshing.insert(task);
+        cx.notify();
+
+        let refreshing = cx.background_spawn(async move { client.refresh_story(id) });
+
+        cx.spawn(async move |this, cx| {
+            let result = refreshing.await;
+            let updated = this.update(cx, |workspace, cx| {
+                if let Err(error) = result {
+                    workspace.data.story_refreshing.remove(&task);
+                    log::warn!("cannot refresh the story: {error}");
+                    workspace.review_error = Some((task, refusal(&error)));
+                }
+
+                cx.notify();
+            });
+
+            if let Err(error) = updated {
+                log::debug!("the window closed before the story refresh answered: {error}");
+            }
+        })
+        .detach();
     }
 
     /// Sets or clears the reviewed check of a story step. The story changes at once.
@@ -3061,6 +3136,7 @@ impl Workspace {
             story_read: self.story_sync.loaded.contains(&id)
                 || self.story_sync.failed.contains(&id)
                 || self.data.stories.contains_key(&id),
+            story_refresh: self.data.story_refresh(task),
         };
 
         let client = self.daemon.clone();
@@ -7074,6 +7150,11 @@ mod tests {
 
                 Some(Event::Done { call })
             }
+            Request::RefreshStory { call, .. } => {
+                sent.send(("refresh".to_owned(), true)).ok();
+
+                Some(Event::Done { call })
+            }
             _ => None,
         });
         let (workspace, cx, _client) = real_task_workspace(&socket, cx);
@@ -7134,6 +7215,487 @@ mod tests {
 
         assert_eq!(story_marks(&workspace, cx), None);
         assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[gpui::test]
+    fn a_new_merged_diff_reads_the_story_again_once(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let (workspace, cx, reads, _marked) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            let diff = crate::daemon::tests::diff_of(7, ReviewSource::Merged, 6);
+
+            workspace.apply_diff(diff, cx);
+        });
+        let again = crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            reads.load(Ordering::SeqCst) == 2
+        });
+        crate::daemon::tests::wait_a_little();
+        redraw(cx);
+
+        assert!(again);
+        assert_eq!(reads.load(Ordering::SeqCst), 2);
+    }
+
+    #[gpui::test]
+    fn a_merged_diff_at_the_head_of_the_story_does_not_read_it_again(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let (workspace, cx, reads, _marked) = story_workspace(
+            ReviewSource::Merged,
+            |_| {
+                let mut story = unmarked(0);
+                "abc".clone_into(&mut story.head);
+
+                story
+            },
+            cx,
+        );
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            let diff = crate::daemon::tests::diff_of(7, ReviewSource::Merged, 6);
+
+            workspace.apply_diff(diff, cx);
+        });
+        crate::daemon::tests::wait_a_little();
+        redraw(cx);
+
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn a_new_merged_diff_during_a_read_queues_one_more_read(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let (workspace, cx, reads, _marked) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            for fingerprint in [6, 7] {
+                let diff = crate::daemon::tests::diff_of(7, ReviewSource::Merged, fingerprint);
+
+                workspace.apply_diff(diff, cx);
+            }
+        });
+        let queued = crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            reads.load(Ordering::SeqCst) == 3
+        });
+
+        assert!(queued);
+    }
+
+    #[gpui::test]
+    fn a_new_live_diff_does_not_read_the_story_again(cx: &mut TestAppContext) {
+        use std::sync::atomic::Ordering;
+
+        let (workspace, cx, reads, _marked) = story_workspace(ReviewSource::Merged, unmarked, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            let diff = crate::daemon::tests::diff_of(7, ReviewSource::Live, 6);
+
+            workspace.apply_diff(diff, cx);
+        });
+        crate::daemon::tests::wait_a_little();
+        redraw(cx);
+
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn refresh_story_sends_the_request_to_the_daemon(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, sent) = story_workspace(
+            ReviewSource::Merged,
+            |_| crate::review_model::sample_stale_story(swarm_protocol::TaskId(7)),
+            cx,
+        );
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+        let review = workspace.read_with(cx, |workspace, _| workspace.review.clone());
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Story, cx));
+        redraw(cx);
+
+        click("story-refresh", cx);
+        let asked = crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            !sent.is_empty()
+        });
+
+        assert!(asked);
+        assert_eq!(sent.try_recv().ok(), Some(("refresh".to_owned(), true)));
+    }
+
+    #[gpui::test]
+    fn two_refresh_asks_send_one_request(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, sent) = story_workspace(
+            ReviewSource::Merged,
+            |_| crate::review_model::sample_stale_story(swarm_protocol::TaskId(7)),
+            cx,
+        );
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+
+        workspace.update(cx, |workspace, cx| {
+            workspace.refresh_story(TaskId(0), cx);
+            workspace.refresh_story(TaskId(0), cx);
+        });
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            !sent.is_empty()
+        });
+        crate::daemon::tests::wait_a_little();
+        redraw(cx);
+
+        assert_eq!(sent.len(), 1);
+    }
+
+    #[gpui::test]
+    fn a_pending_refresh_shows_refreshing_without_the_button(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Done, cx);
+
+        workspace.update(cx, |workspace, _| {
+            workspace.data.story_refreshing.insert(TaskId(0));
+        });
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Running);
+    }
+
+    /// Makes the first worker of the task a daemon agent with this state.
+    fn set_worker(
+        workspace: &Entity<Workspace>,
+        lifecycle: swarm_protocol::AgentLifecycle,
+        status: swarm_protocol::AgentStatus,
+        story_writer: bool,
+        cx: &mut VisualTestContext,
+    ) {
+        workspace.update(cx, |workspace, _| {
+            let writer = workspace
+                .data
+                .tasks
+                .first()
+                .and_then(|task| task.workers.first())
+                .copied();
+            let agent = workspace
+                .data
+                .agents
+                .iter_mut()
+                .find(|agent| Some(agent.id) == writer);
+
+            if let Some(agent) = agent {
+                agent.daemon = Some(crate::model::DaemonAgent {
+                    id: swarm_protocol::AgentId(1),
+                    project: swarm_protocol::ProjectId(1),
+                    task: Some(swarm_protocol::TaskId(1)),
+                    role: swarm_protocol::AgentRole::Worker,
+                    terminal: None,
+                    status,
+                    message: None,
+                    lifecycle,
+                    revision: 1,
+                    worktree: PathBuf::new(),
+                    branch: "swarm/x".into(),
+                    story_writer,
+                    busy: matches!(
+                        (lifecycle, status),
+                        (swarm_protocol::AgentLifecycle::Starting, _)
+                            | (
+                                swarm_protocol::AgentLifecycle::Running,
+                                swarm_protocol::AgentStatus::Unknown
+                                    | swarm_protocol::AgentStatus::Working
+                            )
+                    ),
+                });
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn a_starting_worker_queues_the_refresh(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Done, cx);
+        set_worker(
+            &workspace,
+            swarm_protocol::AgentLifecycle::Starting,
+            swarm_protocol::AgentStatus::Idle,
+            false,
+            cx,
+        );
+
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Queued);
+    }
+
+    #[gpui::test]
+    fn a_running_story_writer_with_unknown_status_makes_the_refresh_running(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Done, cx);
+        set_worker(
+            &workspace,
+            swarm_protocol::AgentLifecycle::Running,
+            swarm_protocol::AgentStatus::Unknown,
+            true,
+            cx,
+        );
+
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Running);
+    }
+
+    /// An element with this selector is on screen.
+    fn shown_named(name: String, cx: &mut VisualTestContext) -> bool {
+        let name: &'static str = Box::leak(name.into_boxed_str());
+
+        cx.debug_bounds(name).is_some()
+    }
+
+    /// The sample workspace with the out-of-date sample story, on Merged in Story mode.
+    fn stale_story_open(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<ReviewView> {
+        workspace.update(cx, |workspace, _| {
+            if let Some(id) = workspace.data.diff_id(TaskId(0)) {
+                let story = crate::review_model::sample_stale_story(id);
+
+                workspace.data.store_story(id, Some(story), &[]);
+            }
+        });
+        let review = story_open(workspace, cx);
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Story, cx));
+        redraw(cx);
+
+        review
+    }
+
+    fn set_agents(workspace: &Entity<Workspace>, status: AgentStatus, cx: &mut VisualTestContext) {
+        workspace.update(cx, |workspace, cx| {
+            for agent in &mut workspace.data.agents {
+                agent.status = status;
+            }
+            cx.notify();
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn the_banner_is_hidden_when_the_story_is_current(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Story, cx));
+        redraw(cx);
+
+        assert!(cx.debug_bounds("story-stale-banner").is_none());
+    }
+
+    #[gpui::test]
+    fn the_banner_shows_in_story_mode_and_not_in_files_or_on_live(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+        let in_story = cx.debug_bounds("story-stale-banner").is_some();
+
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+        redraw(cx);
+        let in_files = cx.debug_bounds("story-stale-banner").is_some();
+
+        pick_source(&workspace, ReviewSource::Live, cx);
+        let on_live = cx.debug_bounds("story-stale-banner").is_some();
+
+        assert!(in_story);
+        assert!(!in_files);
+        assert!(!on_live);
+    }
+
+    #[gpui::test]
+    fn the_banner_is_a_status_with_its_label(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Working, cx);
+
+        let node = review.update(cx, |review, cx| review.story_banner_node(cx));
+
+        assert_eq!(
+            node,
+            Some((
+                Some(Role::Status),
+                Some(
+                    "Story out of date, 2 steps out of date, 2 files not in story, Refresh queued"
+                        .to_owned()
+                )
+            ))
+        );
+    }
+
+    #[gpui::test]
+    fn agents_at_work_queue_the_refresh(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Working, cx);
+
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Queued);
+        assert!(cx.debug_bounds("story-refresh").is_none());
+    }
+
+    #[gpui::test]
+    fn agents_that_are_done_make_the_refresh_ready_with_a_button(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Done, cx);
+
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Ready);
+        assert!(cx.debug_bounds("story-refresh").is_some());
+    }
+
+    #[gpui::test]
+    fn a_working_story_writer_makes_the_refresh_running(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        stale_story_open(&workspace, cx);
+        set_agents(&workspace, AgentStatus::Done, cx);
+
+        workspace.update(cx, |workspace, _| {
+            let writer = workspace
+                .data
+                .tasks
+                .first()
+                .and_then(|task| task.workers.first())
+                .copied();
+            let agent = workspace
+                .data
+                .agents
+                .iter_mut()
+                .find(|agent| Some(agent.id) == writer);
+
+            if let Some(agent) = agent {
+                agent.status = AgentStatus::Working;
+                agent.daemon = Some(crate::model::DaemonAgent {
+                    id: swarm_protocol::AgentId(1),
+                    project: swarm_protocol::ProjectId(1),
+                    task: Some(swarm_protocol::TaskId(1)),
+                    role: swarm_protocol::AgentRole::Worker,
+                    terminal: None,
+                    status: swarm_protocol::AgentStatus::Working,
+                    message: None,
+                    lifecycle: swarm_protocol::AgentLifecycle::Running,
+                    revision: 1,
+                    worktree: PathBuf::new(),
+                    branch: "swarm/x".into(),
+                    story_writer: true,
+                    busy: true,
+                });
+            }
+        });
+
+        let refresh =
+            workspace.read_with(cx, |workspace, _| workspace.data.story_refresh(TaskId(0)));
+
+        assert_eq!(refresh, Refresh::Running);
+    }
+
+    #[gpui::test]
+    fn a_stale_step_has_the_tag_and_the_label(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+        story_flow(&review, cx);
+
+        let (_, label, _) = review.update(cx, |review, cx| review.story_step_node(1, cx));
+
+        assert!(cx.debug_bounds("story-stale-tag-1").is_some());
+        assert!(cx.debug_bounds("story-stale-tag-0").is_none());
+        assert!(label.is_some_and(|label| label.ends_with(", out of date")));
+    }
+
+    #[gpui::test]
+    fn flows_with_a_stale_step_have_a_dot_hidden_from_assistive_technology(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+
+        let hidden = review.update(cx, |_, cx| ReviewView::story_dot_of_flow_hidden(0, cx));
+
+        assert!(hidden);
+        assert!(cx.debug_bounds("story-flow-stale-0").is_some());
+        assert!(cx.debug_bounds("story-flow-stale-1").is_some());
+        assert!(cx.debug_bounds("story-flow-stale-2").is_none());
+    }
+
+    #[gpui::test]
+    fn the_not_in_story_row_is_a_labelled_button_that_shows_the_file_in_files(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+        let node = review.update(cx, |review, cx| review.story_stale_row_node(cx));
+        let glyphs = file_named(&workspace, ReviewSource::Merged, "glyphs.rs", cx);
+
+        click("story-stale-row", cx);
+
+        assert_eq!(
+            node,
+            Some((Some(Role::Button), Some("Not in story, 2 files".to_owned())))
+        );
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+        assert_eq!(review.read_with(cx, |r, _| r.selected_file()), Some(glyphs));
+        assert!(body_at_file(&review, glyphs, cx));
+    }
+
+    #[gpui::test]
+    fn a_file_left_out_shows_the_tag_on_merged_with_a_story_only(cx: &mut TestAppContext) {
+        let (workspace, cx) = setup(cx);
+        let review = stale_story_open(&workspace, cx);
+        let glyphs = file_named(&workspace, ReviewSource::Merged, "glyphs.rs", cx);
+        let other = file_named(&workspace, ReviewSource::Merged, "grid.rs", cx);
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+        redraw(cx);
+        review.update(cx, |review, cx| review.select_file(glyphs, cx));
+        redraw(cx);
+        let tag = shown_named(format!("review-not-in-story-{glyphs}"), cx);
+        let elsewhere = shown_named(format!("review-not-in-story-{other}"), cx);
+
+        pick_source(&workspace, ReviewSource::Live, cx);
+        let on_live = (0..12).any(|file| shown_named(format!("review-not-in-story-{file}"), cx));
+
+        assert!(tag);
+        assert!(!elsewhere);
+        assert!(!on_live);
     }
 
     #[gpui::test]

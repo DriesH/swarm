@@ -17,7 +17,7 @@ use swarm_ui::fonts::MONO_FONT;
 use swarm_ui::prelude::*;
 use swarm_ui::roving::RovingGrid;
 use swarm_ui::styles::focus_ring;
-use swarm_ui::{LaneRail, Scrollbar, ThemeColors, lane_rail_width};
+use swarm_ui::{AgentStatus, LaneRail, Scrollbar, StatusRing, ThemeColors, lane_rail_width};
 
 use super::{NAV_WIDTH, ReviewInput, ReviewView, cursor_ring, progress_meter, update_workspace};
 use crate::actions::{
@@ -25,9 +25,9 @@ use crate::actions::{
 };
 use crate::markdown::{self, Markdown};
 use crate::model::TaskId;
-use crate::review_model::{hunk_anchor, side_of};
-use crate::story_model::{Decisions, StoryModel};
-use swarm_ui::a11y::accessible;
+use crate::review_model::{hunk_anchor, plural, side_of};
+use crate::story_model::{Decisions, Refresh, StoryModel};
+use swarm_ui::a11y::{A11yFlags, WithA11yFlags, accessible};
 
 mod code;
 mod overview;
@@ -699,6 +699,25 @@ fn block_items(
     }
 }
 
+/// The dot of a flow that has a step out of date. The flow row's label says it, so the dot
+/// is hidden from assistive technology.
+fn stale_dot(flow: usize, colors: &ThemeColors) -> A11yFlags<Stateful<Div>> {
+    div()
+        .id(("story-flow-stale", flow))
+        .debug_selector(move || format!("story-flow-stale-{flow}"))
+        .size(px(6.))
+        .flex_none()
+        .mt(px(6.))
+        .rounded_full()
+        .bg(colors.warn)
+        .a11y_flags()
+        .hidden(true)
+}
+
+fn plural_of(number: usize, one: &str, many: &str) -> String {
+    plural(u32::try_from(number).unwrap_or(u32::MAX), one, many)
+}
+
 fn text(size: f32) -> Div {
     div().text_size(px(size)).line_height(gpui::relative(1.4))
 }
@@ -776,6 +795,17 @@ impl ReviewView {
             .as_ref()?
             .other_reason(path)
             .map(|reason| SharedString::from(reason.to_owned()))
+    }
+
+    /// The card of the file on Merged shows the Not in story tag: the story leaves out
+    /// changed lines of it.
+    pub(super) fn story_not_in_story(&self, path: &str, source: ReviewSource) -> bool {
+        source == ReviewSource::Merged
+            && self
+                .story
+                .model
+                .as_ref()
+                .is_some_and(|model| model.not_in_story_reason(path).is_some())
     }
 
     pub(crate) fn story_set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
@@ -1030,7 +1060,14 @@ impl ReviewView {
                 .map(|step| step.code.clone())
                 .unwrap_or_default()
         } else {
-            data.code.clone()
+            model
+                .finding_code(finding)
+                .iter()
+                .map(|code| swarm_protocol::story::CodeRef {
+                    path: code.path.clone(),
+                    lines: code.lines,
+                })
+                .collect()
         };
         let anchor = StepAnchor {
             step: id,
@@ -1383,6 +1420,8 @@ impl ReviewView {
         .child(text(13.).flex_1().child("Overview"));
 
         let findings = Self::findings_nav_row(&model, colors, cx);
+        let other = Self::other_nav_row(&model, colors, cx);
+        let left_out = Self::not_in_story_nav_row(&model, other.is_none(), colors, cx);
 
         let flows = (0..model.flows.len()).map(|flow| {
             let title = model.story.flows[flow].title.clone();
@@ -1411,6 +1450,7 @@ impl ReviewView {
                     })
                     .child(title),
             )
+            .children(model.flow_has_stale(flow).then(|| stale_dot(flow, colors)))
             .child(
                 mono(11.)
                     .pt(px(1.))
@@ -1465,7 +1505,8 @@ impl ReviewView {
                     .px(px(8.))
                     .children(flows),
             )
-            .children(Self::other_nav_row(&model, colors, cx))
+            .children(other)
+            .children(left_out)
             .children(self.outdated_nav_row(page == Page::Outdated, colors, cx))
             .into_any_element()
     }
@@ -1555,6 +1596,109 @@ impl ReviewView {
                 )
                 .child(text(13.).flex_1().child("Findings"))
                 .child(status),
+        )
+    }
+
+    /// The banner under the header while the story is out of date. `None` when the story
+    /// is current, and on Live and in Files.
+    pub(super) fn story_banner(
+        &self,
+        input: &ReviewInput,
+        colors: &ThemeColors,
+    ) -> Option<Stateful<Div>> {
+        let model = self.story.model.as_ref().filter(|_| self.story_shows())?;
+        let fingerprint = input.diff.as_ref()?.fingerprint;
+        if model.is_current(Some(fingerprint)) || model.view.commit == model.view.head {
+            return None;
+        }
+
+        let (stale, left_out) = (model.stale_count(), model.not_in_story_files().len());
+        let parts = [
+            (stale > 0).then(|| format!("{} out of date", plural_of(stale, "step", "steps"))),
+            (left_out > 0)
+                .then(|| format!("{} not in story", plural_of(left_out, "file", "files"))),
+        ];
+        let summary = parts.iter().flatten().cloned().collect::<Vec<_>>();
+        let progress = match input.story_refresh {
+            Refresh::Queued => "Refresh queued",
+            Refresh::Ready => "Ready to refresh",
+            Refresh::Running => "Refreshing",
+        };
+        let label = ["Story out of date".to_owned()]
+            .into_iter()
+            .chain(summary.iter().cloned())
+            .chain([progress.to_owned()])
+            .collect::<Vec<_>>()
+            .join(", ");
+        let summary = summary.join(" \u{b7} ");
+
+        let right = match input.story_refresh {
+            Refresh::Queued => h_flex()
+                .gap(px(6.))
+                .child(
+                    Icon::new(IconName::Clock)
+                        .size(IconSize::Custom(px(13.)))
+                        .color(Color::Muted),
+                )
+                .child(text(12.).text_color(colors.muted).child("Refresh queued"))
+                .into_any_element(),
+            Refresh::Ready => {
+                let (workspace, task) = (self.workspace.clone(), input.task);
+
+                Button::new("story-refresh", "Refresh story")
+                    .variant(ButtonVariant::Secondary)
+                    .debug_selector(|| "story-refresh".to_owned())
+                    .on_click(move |_, _, cx| {
+                        update_workspace(&workspace, cx, move |workspace, cx| {
+                            workspace.refresh_story(task, cx);
+                        });
+                    })
+                    .into_any_element()
+            }
+            Refresh::Running => h_flex()
+                .gap(px(7.))
+                .child(StatusRing::new(AgentStatus::Working))
+                .child(
+                    text(12.)
+                        .text_color(colors.muted)
+                        .child("Refreshing\u{2026}"),
+                )
+                .into_any_element(),
+        };
+
+        Some(
+            accessible(h_flex().id("story-stale-banner"), Role::Status, label)
+                .debug_selector(|| "story-stale-banner".to_owned())
+                .h(px(42.))
+                .flex_none()
+                .gap(px(12.))
+                .pl(px(16.))
+                .pr(px(12.))
+                .bg(colors.warn_bg)
+                .border_b_1()
+                .border_color(colors.line)
+                .child(
+                    Icon::new(IconName::Alert)
+                        .size(IconSize::Medium)
+                        .color(Color::Warn),
+                )
+                .child(
+                    text(12.5)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.warn)
+                        .child("Story out of date"),
+                )
+                .child(mono(11.5).text_color(colors.muted).child(format!(
+                    "{} \u{2192} {}",
+                    model.short_commit(),
+                    model.short_head()
+                )))
+                .children(
+                    (!summary.is_empty())
+                        .then(|| text(12.5).text_color(colors.muted).child(summary)),
+                )
+                .child(div().flex_1())
+                .child(right),
         )
     }
 
@@ -1902,16 +2046,16 @@ impl ReviewView {
                         .child(title)
                         .child(symbols),
                 )
-                .children(model.finding_count(step).map(|findings| {
-                    text(11.)
-                        .flex_none()
-                        .px(px(8.))
-                        .py(px(1.))
-                        .rounded_full()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(colors.warn)
-                        .bg(colors.warn_bg)
-                        .child(findings)
+                .children(
+                    model
+                        .finding_count(step)
+                        .map(|findings| Tag::new(findings).tone(TagTone::Warn)),
+                )
+                .children(model.is_stale(step).then(|| {
+                    div()
+                        .id(("story-stale-tag", step))
+                        .debug_selector(move || format!("story-stale-tag-{step}"))
+                        .child(Tag::new("Out of date").tone(TagTone::Warn))
                 }))
                 .child(
                     text(11.)
@@ -2084,6 +2228,53 @@ impl ReviewView {
         if let Some(position) = position {
             self.story.list.scroll_to_reveal_item(position);
         }
+    }
+
+    /// The role and label of the banner; `None` while it is hidden.
+    pub(crate) fn story_banner_node(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Option<Role>, Option<String>)> {
+        use gpui::Element as _;
+
+        let input = self.input.clone()?;
+        let colors = cx.theme().colors().clone();
+        let banner = self.story_banner(&input, &colors)?;
+        let mut node = gpui::accesskit::Node::new(Role::Unknown);
+
+        banner.write_a11y_info(&mut node);
+
+        Some((banner.a11y_role(), node.label().map(str::to_owned)))
+    }
+
+    /// Whether the dot of a flow is hidden from assistive technology.
+    pub(crate) fn story_dot_of_flow_hidden(flow: usize, cx: &mut Context<Self>) -> bool {
+        use gpui::Element as _;
+
+        let colors = cx.theme().colors().clone();
+        let dot = stale_dot(flow, &colors);
+        let mut node = gpui::accesskit::Node::new(Role::Unknown);
+
+        dot.write_a11y_info(&mut node);
+
+        node.is_hidden()
+    }
+
+    /// The role and label of the Not in story row of the left column.
+    pub(crate) fn story_stale_row_node(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> Option<(Option<Role>, Option<String>)> {
+        use gpui::Element as _;
+
+        let model = self.story.model.clone()?;
+        let colors = cx.theme().colors().clone();
+        let row = Self::not_in_story_row(&model, &colors, cx)?;
+        let mut node = gpui::accesskit::Node::new(Role::Unknown);
+
+        row.write_a11y_info(&mut node);
+
+        Some((row.a11y_role(), node.label().map(str::to_owned)))
     }
 
     /// The role, label and selected state of the row of a step.

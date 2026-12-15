@@ -1,6 +1,6 @@
 //! Fake data for the app shell. Plain data, no gpui entities.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -16,6 +16,8 @@ use swarm_protocol::{
 use swarm_term::{BlockedKind, ExitStatus};
 use swarm_ui::prelude::Color;
 use swarm_ui::{AgentStatus, PROJECT_TILE_COLORS};
+
+use crate::story_model::Refresh;
 
 /// The clock of fake data: snapshots and tests show times relative to it.
 pub(crate) const SAMPLE_NOW: u64 = 1_800_000_000_000;
@@ -196,6 +198,10 @@ pub(crate) struct DaemonAgent {
     pub revision: u64,
     pub worktree: PathBuf,
     pub branch: SharedString,
+    /// A worker that writes the task's review story.
+    pub story_writer: bool,
+    /// The daemon's busy rule, see `AgentInfo::is_busy`.
+    pub busy: bool,
 }
 
 /// The sidebar and tile visuals for a daemon status.
@@ -294,6 +300,14 @@ impl Agent {
                     )
             }
             None => matches!(self.status, AgentStatus::Working | AgentStatus::Blocked),
+        }
+    }
+
+    /// The daemon's busy rule, so the app and the daemon agree on "agent working".
+    pub(crate) fn is_busy(&self) -> bool {
+        match &self.daemon {
+            Some(daemon) => daemon.busy,
+            None => self.is_working(),
         }
     }
 
@@ -778,6 +792,8 @@ pub(crate) struct FakeData {
     pub story_marks: HashMap<swarm_protocol::TaskId, Rc<[swarm_protocol::StoryMark]>>,
     /// The findings of each story that the user marked as not an issue, apart from the view.
     pub story_dismissed: HashMap<swarm_protocol::TaskId, Rc<[String]>>,
+    /// Tasks whose story refresh the user asked for, until a story writer starts.
+    pub story_refreshing: HashSet<TaskId>,
     /// The slugs of the Field guide creatures the user has caught.
     pub caught_creatures: Vec<String>,
 }
@@ -1615,6 +1631,8 @@ impl FakeData {
             revision: info.revision,
             worktree: info.worktree.clone(),
             branch: SharedString::new(&info.branch),
+            story_writer: info.story_writer,
+            busy: info.is_busy(),
         };
 
         let existing = self.agents.iter_mut().find(|agent| {
@@ -1646,6 +1664,10 @@ impl FakeData {
         };
 
         self.refresh_task_status(task);
+
+        if info.story_writer && info.is_busy() {
+            self.story_refreshing.remove(&task);
+        }
 
         Some(ids)
     }
@@ -2028,6 +2050,32 @@ impl FakeData {
                 .filter(|agent| agent.is_working())
                 .count()
         })
+    }
+
+    /// Where the refresh of an out-of-date story stands: the story writer works or the
+    /// user just asked, else another agent works, else the user can start it.
+    pub(crate) fn story_refresh(&self, task: TaskId) -> Refresh {
+        let workers: Vec<&Agent> = self
+            .task(task)
+            .into_iter()
+            .flat_map(|task| &task.workers)
+            .filter_map(|id| self.agent(*id))
+            .collect();
+        let writing = workers.iter().any(|agent| {
+            agent.is_busy()
+                && agent
+                    .daemon
+                    .as_ref()
+                    .is_some_and(|daemon| daemon.story_writer)
+        });
+
+        if writing || self.story_refreshing.contains(&task) {
+            Refresh::Running
+        } else if workers.iter().any(|agent| agent.is_busy()) {
+            Refresh::Queued
+        } else {
+            Refresh::Ready
+        }
     }
 
     pub(crate) fn has_daemon_task(&self, id: swarm_protocol::TaskId) -> bool {
@@ -2691,6 +2739,8 @@ impl FakeData {
                 revision: 1,
                 worktree: PathBuf::new(),
                 branch: "main".into(),
+                story_writer: false,
+                busy: false,
             });
         }
 
@@ -2763,6 +2813,8 @@ impl FakeData {
                 revision: 1,
                 worktree: PathBuf::new(),
                 branch: "main".into(),
+                story_writer: false,
+                busy: false,
             }),
             tile_large: false,
         });
@@ -3222,6 +3274,7 @@ mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            story_writer: false,
         }
     }
 

@@ -128,6 +128,14 @@ _Avoid_: Column, track, swimlane
 A possible problem in a task's changes that the story writer reports and the user raises or dismisses.
 _Avoid_: Issue, warning, flag
 
+**Out of date**:
+A story step whose code changed after the story was written.
+_Avoid_: Stale, outdated, changed
+
+**Not in story**:
+The changed lines that no step and no other change of the story covers.
+_Avoid_: Uncovered, missing, leftover
+
 **Story writer**:
 The worker that writes a task's story after the other workers are done.
 _Avoid_: Narrator, explainer

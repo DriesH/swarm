@@ -1264,9 +1264,17 @@ impl Workspace {
     /// Keeps a diff the daemon sent, and redraws when it differs from the one known.
     pub(crate) fn apply_diff(&mut self, diff: TaskDiff, cx: &mut Context<Self>) {
         let (task, source) = (diff.task, diff.source);
+        let head = diff.head.clone();
 
         if self.data.store_diff(diff) {
             self.reload_changed_files(task, source, cx);
+
+            if source == ReviewSource::Merged {
+                if let Some(local) = self.data.task_with_daemon_id(task) {
+                    self.data.story_refreshing.remove(&local);
+                }
+                self.merged_diff_changed(task, &head, cx);
+            }
 
             if source == ReviewSource::Live && self.files_task == Some(task) {
                 self.data.rebuild_file_tree(task, true);
@@ -3227,6 +3235,7 @@ pub(crate) mod tests {
             created_at: 0,
             started_at: None,
             ended_at: None,
+            story_writer: false,
         }
     }
 

@@ -21,6 +21,7 @@ pub enum IconName {
     ChevronRight,
     ChevronUp,
     ClaudeCode,
+    Clock,
     Close,
     Codex,
     Diff,
@@ -70,7 +71,7 @@ macro_rules! fill_icon {
 }
 
 impl IconName {
-    pub const ALL: [Self; 34] = [
+    pub const ALL: [Self; 35] = [
         Self::Agent,
         Self::Alert,
         Self::Bee,
@@ -81,6 +82,7 @@ impl IconName {
         Self::ChevronRight,
         Self::ChevronUp,
         Self::ClaudeCode,
+        Self::Clock,
         Self::Close,
         Self::Codex,
         Self::Diff,
@@ -119,6 +121,7 @@ impl IconName {
             Self::ChevronRight => "chevron_right",
             Self::ChevronUp => "chevron_up",
             Self::ClaudeCode => "claude_code",
+            Self::Clock => "clock",
             Self::Close => "close",
             Self::Codex => "codex",
             Self::Diff => "diff",
@@ -174,6 +177,10 @@ impl IconName {
             Self::ChevronUp => stroke_icon!("2", r#"<path d="m6 15 6-6 6 6"/>"#),
             Self::ClaudeCode => fill_icon!(
                 "M20.998 10.949H24v3.102h-3v3.028h-1.487V20H18v-2.921h-1.487V20H15v-2.921H9V20H7.488v-2.921H6V20H4.487v-2.921H3V14.05H0V10.95h3V5h17.998v5.949zM6 10.949h1.488V8.102H6v2.847zm10.51 0H18V8.102h-1.49v2.847z"
+            ),
+            Self::Clock => stroke_icon!(
+                "1.8",
+                r#"<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/>"#
             ),
             Self::Close => stroke_icon!("2", r#"<path d="M6 6l12 12M18 6 6 18"/>"#),
             Self::Codex => fill_icon!(

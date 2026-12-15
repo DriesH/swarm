@@ -1075,6 +1075,15 @@ impl Client {
         )
     }
 
+    /// Asks the task's orchestrator to refresh the story that is out of date.
+    pub fn refresh_story(&self, task: TaskId) -> Result<(), ClientError> {
+        self.done(
+            |call| Request::RefreshStory { call, task },
+            "RefreshStory",
+            self.reply_timeout,
+        )
+    }
+
     /// Marks a story finding as not an issue, or clears the mark.
     pub fn set_finding_dismissed(
         &self,

@@ -14,9 +14,9 @@ use swarm_protocol::story::{
 };
 use swarm_protocol::{
     AgentId as DaemonAgentId, CommentAnchor, CommentEvent, CommentId, CommentState, DiffHunk,
-    DiffLine, DiffLineKind, DiffSide, DiffStat, FileChange, FileDiff, Fold, LineAnchor, NewComment,
-    ReviewComment, ReviewSource, StepAnchor, StoryBlock, StoryMark, StoryStepCode, StoryView,
-    TaskDiff, TaskId,
+    DiffLine, DiffLineKind, DiffSide, DiffStat, FileChange, FileDiff, FindingCode, Fold,
+    LineAnchor, NewComment, ReviewComment, ReviewSource, StepAnchor, StoryBlock, StoryMark,
+    StoryStepCode, StoryView, TaskDiff, TaskId,
 };
 
 use crate::model::AgentKind;
@@ -1824,6 +1824,7 @@ pub(crate) fn sample_story(task: TaskId) -> StoryView {
                 id: sample.id.to_owned(),
                 digest: hasher.finish(),
                 changed,
+                stale: false,
                 blocks,
             });
         }
@@ -2107,16 +2108,57 @@ pub(crate) fn sample_story(task: TaskId) -> StoryView {
         })
         .collect();
 
+    let finding_codes = story
+        .findings
+        .iter()
+        .map(|finding| FindingCode {
+            id: finding.id.clone(),
+            code: finding.code.clone(),
+        })
+        .collect();
+
     StoryView {
         task,
         commit: "sample".to_owned(),
+        head: "sample".to_owned(),
         fingerprint: diff.fingerprint,
         json: serde_json::to_string(&story).unwrap_or_default(),
         posted_at: 0,
         steps: codes,
+        not_in_story: Vec::new(),
+        findings: finding_codes,
         marks,
         dismissed: vec!["cache-grows".to_owned()],
     }
+}
+
+/// The sample story after the code moved on: its Merged head differs, two steps in the
+/// first two flows are out of date and two files are not in the story.
+#[cfg(any(test, feature = "snapshot"))]
+pub(crate) fn sample_stale_story(task: TaskId) -> StoryView {
+    let mut story = sample_story(task);
+
+    "a41c9e2".clone_into(&mut story.commit);
+    "7f3d210".clone_into(&mut story.head);
+    story.fingerprint ^= 1;
+    for index in [1, 7] {
+        if let Some(code) = story.steps.get_mut(index) {
+            code.stale = true;
+            code.digest ^= 1;
+        }
+    }
+    story.not_in_story = vec![
+        swarm_protocol::NotInStory {
+            path: "crates/swarm-term/src/glyphs.rs".to_owned(),
+            lines: vec![(12, 18)],
+        },
+        swarm_protocol::NotInStory {
+            path: "crates/swarm-ui/src/lib.rs".to_owned(),
+            lines: Vec::new(),
+        },
+    ];
+
+    story
 }
 
 /// The new-side numbers of the added lines of a block's first hunk.

@@ -1986,6 +1986,74 @@ pub fn changed_files(worktree: &Path, base: &str, tip: &str) -> Result<Vec<Chang
     Ok(files)
 }
 
+/// How one path differs between two commits, as zero-context hunks without rows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PathChange {
+    /// The path is not a file at the newer commit.
+    pub deleted: bool,
+    /// Any difference at all: lines, mode or binary content.
+    pub differs: bool,
+    /// Counts only; `lines` is empty.
+    pub hunks: Vec<DiffHunk>,
+}
+
+/// How each path that differs between the commits `older` and `newer` differs, by
+/// lossy UTF-8 path. A path that is not in the map did not change.
+pub fn path_changes(
+    worktree: &Path,
+    older: &str,
+    newer: &str,
+) -> Result<HashMap<String, PathChange>, Error> {
+    let numstat = diff_command(
+        worktree,
+        (older, newer),
+        DiffScope::Committed,
+        None,
+        &["--numstat", "-z"],
+    )?;
+    let patch = diff_command(
+        worktree,
+        (older, newer),
+        DiffScope::Committed,
+        None,
+        &["-p", "-U0"],
+    )?;
+    let items = tracked_items(&numstat, &patch).ok_or_else(|| {
+        Error::Invalid("the diff between the two commits changed while it was read".to_owned())
+    })?;
+
+    let mut changes = HashMap::with_capacity(items.len());
+    for item in &items {
+        let Item::Tracked { path, blocks, .. } = item else {
+            continue;
+        };
+
+        let mut change = PathChange {
+            differs: true,
+            ..PathChange::default()
+        };
+        for block in blocks {
+            read_path_change(&patch[block.clone()], &mut change);
+        }
+        changes.insert(String::from_utf8_lossy(path).into_owned(), change);
+    }
+
+    Ok(changes)
+}
+
+fn read_path_change(block: &[u8], change: &mut PathChange) {
+    let mut in_hunks = false;
+
+    for line in block.split(|byte| *byte == b'\n') {
+        if line.starts_with(b"@@ ") {
+            in_hunks = true;
+            change.hunks.extend(parse_hunk_header(line));
+        } else if !in_hunks && line.starts_with(b"deleted file mode ") {
+            change.deleted = true;
+        }
+    }
+}
+
 /// Header lines of a patch block that end in a file mode.
 const GITLINK_HEADERS: [&[u8]; 5] = [
     b"old mode ",

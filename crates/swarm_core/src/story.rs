@@ -11,11 +11,12 @@ use swarm_protocol::story::{
     STORY_PATH_BYTES, STORY_STEPS_PER_FLOW, STORY_TITLE_CHARS, Story,
 };
 use swarm_protocol::{
-    DiffHunk, DiffLine, DiffLineKind, FileChange, FileDiff, STORY_BLOCK_ROWS, StoryBlock,
+    DiffHunk, DiffLine, DiffLineKind, FileChange, FileDiff, NotInStory, STORY_BLOCK_ROWS,
+    StoryBlock,
 };
 
 use crate::Error;
-use crate::git::{self, BlobShape, ChangedLines, DiffBudget, DiffScope, Fingerprint};
+use crate::git::{self, BlobShape, ChangedLines, DiffBudget, DiffScope, Fingerprint, PathChange};
 
 /// The most problems one check reports.
 const PROBLEMS_LISTED: usize = 100;
@@ -361,8 +362,7 @@ fn coverage(
     changes: &[ChangedLines],
     problems: &mut Vec<String>,
 ) {
-    let mut whole: HashSet<&str> = HashSet::new();
-    let mut ranges: HashMap<&str, Vec<(u32, u32)>> = HashMap::new();
+    let mut covers = Covers::default();
 
     for (found, _) in refs
         .iter()
@@ -370,57 +370,139 @@ fn coverage(
         .filter(|(found, usable)| **usable && found.covers)
     {
         match found.target {
-            Target::Whole => {
-                whole.insert(found.path);
-            }
-            Target::Range(first, last) => ranges.entry(found.path).or_default().push((first, last)),
+            Target::Whole => covers.add_whole(found.path),
+            Target::Range(first, last) => covers.add_range(found.path, first, last),
             Target::Line(_) => {}
         }
     }
-    for covers in ranges.values_mut() {
-        covers.sort_unstable();
+
+    for left in covers.uncovered(changes) {
+        let path = &left.path;
+
+        problems.push(match left.part {
+            Part::Whole => format!("uncovered: {path} (whole file)"),
+            Part::Added(first, last) if first == last => format!("uncovered: {path} {first}"),
+            Part::Added(first, last) => format!("uncovered: {path} {first}-{last}"),
+            Part::Deletion(line) => format!("uncovered: {path} deletion at line {line}"),
+        });
+    }
+}
+
+/// What covers changes: whole files and line ranges of the new side, by path.
+#[derive(Default)]
+pub struct Covers {
+    whole: HashSet<String>,
+    ranges: HashMap<String, Vec<(u32, u32)>>,
+}
+
+/// Changes that nothing covers, in one file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Uncovered {
+    pub path: String,
+    pub part: Part,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Part {
+    /// A file that only a ref without lines can cover.
+    Whole,
+    /// Added lines, inclusive.
+    Added(u32, u32),
+    /// The line that stands for a run of deleted lines.
+    Deletion(u32),
+}
+
+impl Covers {
+    pub fn add_whole(&mut self, path: &str) {
+        self.whole.insert(path.to_owned());
     }
 
-    for file in changes {
-        if whole.contains(file.path.as_str()) {
-            continue;
+    pub fn add_range(&mut self, path: &str, first: u32, last: u32) {
+        self.ranges
+            .entry(path.to_owned())
+            .or_default()
+            .push((first, last));
+    }
+
+    /// The changes that no cover holds, per file in the order of `changes`.
+    pub fn uncovered(&mut self, changes: &[ChangedLines]) -> Vec<Uncovered> {
+        for covers in self.ranges.values_mut() {
+            covers.sort_unstable();
         }
-        if file.whole_only {
-            problems.push(format!("uncovered: {} (whole file)", file.path));
 
-            continue;
-        }
+        let mut left = Vec::new();
+        for file in changes {
+            if self.whole.contains(&file.path) {
+                continue;
+            }
 
-        let covers = ranges
-            .get(file.path.as_str())
-            .map_or(&[][..], Vec::as_slice);
+            let uncovered = |part| Uncovered {
+                path: file.path.clone(),
+                part,
+            };
+            if file.whole_only {
+                left.push(uncovered(Part::Whole));
 
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for range in &file.added {
-            for (first, last) in uncovered_parts(*range, covers) {
-                match runs.last_mut() {
-                    Some(run) if first <= run.1.saturating_add(1) => run.1 = run.1.max(last),
-                    _ => runs.push((first, last)),
+                continue;
+            }
+
+            let covers = self.ranges.get(&file.path).map_or(&[][..], Vec::as_slice);
+
+            let mut runs: Vec<(u32, u32)> = Vec::new();
+            for range in &file.added {
+                for (first, last) in uncovered_parts(*range, covers) {
+                    match runs.last_mut() {
+                        Some(run) if first <= run.1.saturating_add(1) => run.1 = run.1.max(last),
+                        _ => runs.push((first, last)),
+                    }
                 }
             }
-        }
-        for (first, last) in runs {
-            if first == last {
-                problems.push(format!("uncovered: {} {first}", file.path));
-            } else {
-                problems.push(format!("uncovered: {} {first}-{last}", file.path));
-            }
+            left.extend(
+                runs.into_iter()
+                    .map(|(first, last)| uncovered(Part::Added(first, last))),
+            );
+
+            left.extend(
+                file.deletions
+                    .iter()
+                    .filter(|line| {
+                        !covers
+                            .iter()
+                            .any(|(first, last)| (first..=last).contains(line))
+                    })
+                    .map(|line| uncovered(Part::Deletion(*line))),
+            );
         }
 
-        for line in &file.deletions {
-            if !covers
-                .iter()
-                .any(|(first, last)| (first..=last).contains(&line))
-            {
-                problems.push(format!("uncovered: {} deletion at line {line}", file.path));
-            }
+        left
+    }
+}
+
+/// The uncovered changes as the files of "not in story". A whole file has no lines.
+pub fn not_in_story(uncovered: Vec<Uncovered>) -> Vec<NotInStory> {
+    let mut files: Vec<NotInStory> = Vec::new();
+
+    for left in uncovered {
+        let lines = match left.part {
+            Part::Whole => None,
+            Part::Added(first, last) => Some((first, last)),
+            Part::Deletion(line) => Some((line, line)),
+        };
+
+        match files.last_mut() {
+            Some(file) if file.path == left.path => file.lines.extend(lines),
+            _ => files.push(NotInStory {
+                path: left.path,
+                lines: lines.into_iter().collect(),
+            }),
         }
     }
+
+    for file in &mut files {
+        file.lines.sort_unstable();
+    }
+
+    files
 }
 
 /// The parts of `range` that no cover holds. `covers` is sorted by start.
@@ -470,6 +552,136 @@ impl StoryFile {
         let lines = git::blob_lines(worktree, commit, path)?;
 
         Ok(Self { diff, lines })
+    }
+
+    /// The number of lines at the commit. `None` for a missing, binary or huge file.
+    pub fn line_count(&self) -> Option<u32> {
+        self.lines
+            .as_ref()
+            .map(|lines| u32::try_from(lines.len()).unwrap_or(u32::MAX))
+    }
+}
+
+/// Where a code ref of a story is at a newer commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mapped {
+    /// The lines at the newer commit; as near as they can be when `stale`.
+    pub lines: Option<[u32; 2]>,
+    /// A line of the ref changed, or its file was deleted.
+    pub stale: bool,
+}
+
+/// Maps the code refs of a story from the commit it was posted at to a newer commit.
+pub struct Mapper<'a> {
+    worktree: &'a Path,
+    old: &'a str,
+    new: &'a str,
+    changes: Option<HashMap<String, PathChange>>,
+}
+
+impl<'a> Mapper<'a> {
+    pub fn new(worktree: &'a Path, old: &'a str, new: &'a str) -> Self {
+        Self {
+            worktree,
+            old,
+            new,
+            changes: None,
+        }
+    }
+
+    /// Maps one ref. `new_length` is the length of its file at the newer commit. Reads
+    /// the changes of all paths from git once.
+    pub fn map(
+        &mut self,
+        path: &str,
+        lines: Option<[u32; 2]>,
+        new_length: Option<u32>,
+    ) -> Result<Mapped, Error> {
+        if self.old == self.new {
+            return Ok(Mapped {
+                lines,
+                stale: false,
+            });
+        }
+
+        let changes = match &mut self.changes {
+            Some(changes) => changes,
+            none => none.insert(git::path_changes(self.worktree, self.old, self.new)?),
+        };
+        let unchanged = PathChange::default();
+        let change = changes.get(path).unwrap_or(&unchanged);
+
+        Ok(map_lines(lines, change, new_length))
+    }
+}
+
+fn map_lines(lines: Option<[u32; 2]>, change: &PathChange, new_length: Option<u32>) -> Mapped {
+    let Some([first, last]) = lines else {
+        return Mapped {
+            lines,
+            stale: change.differs || change.deleted,
+        };
+    };
+    if change.deleted {
+        return Mapped { lines, stale: true };
+    }
+
+    let mut stale = false;
+    let (mut start_shift, mut end_shift) = (0_i64, 0_i64);
+    let (mut start_at, mut end_at) = (None, None);
+
+    for hunk in &change.hunks {
+        let delta = i64::from(hunk.new_lines) - i64::from(hunk.old_lines);
+
+        if hunk.old_lines > 0 {
+            let old_last = hunk.old_start + hunk.old_lines - 1;
+
+            stale |= hunk.old_start <= last && old_last >= first;
+            if hunk.new_lines == 0 {
+                // A deletion has the anchor that coverage gives it: the line after it,
+                // or the last line at the end of the file.
+                stale |= hunk.old_start + hunk.old_lines == first;
+                stale |= hunk.old_start == last + 1 && new_length == Some(hunk.new_start);
+            }
+
+            if hunk.old_start <= first && first <= old_last {
+                start_at = Some(if hunk.new_lines > 0 {
+                    hunk.new_start
+                } else {
+                    hunk.new_start + 1
+                });
+            } else if old_last < first {
+                start_shift += delta;
+            }
+            if hunk.old_start <= last && last <= old_last {
+                end_at = Some(if hunk.new_lines > 0 {
+                    hunk.new_start + hunk.new_lines - 1
+                } else {
+                    hunk.new_start
+                });
+            } else if old_last < last {
+                end_shift += delta;
+            }
+        } else {
+            // An insertion after line `old_start`.
+            stale |= hunk.old_start >= first && hunk.old_start < last;
+            if hunk.old_start < first {
+                start_shift += delta;
+            }
+            if hunk.old_start < last {
+                end_shift += delta;
+            }
+        }
+    }
+
+    let top = new_length.unwrap_or(u32::MAX).max(1);
+    let clamped = |line: i64| u32::try_from(line.max(1)).map_or(top, |line| line.min(top));
+    let start = clamped(start_at.map_or(i64::from(first) + start_shift, i64::from));
+    let end = clamped(end_at.map_or(i64::from(last) + end_shift, i64::from)).max(start);
+
+    Mapped {
+        lines: Some([start, end]),
+        stale,
     }
 }
 
