@@ -2,6 +2,20 @@
 
 Every release of Swarm. The newest is on top.
 
+## 1.1.0 (2026-12-15)
+
+### Added
+
+- Added existing branches and a branch prefix setting ([#72](https://github.com/DriesH/swarm/pull/72))
+- Added plan grilling with a grill agent ([#75](https://github.com/DriesH/swarm/pull/75))
+- Added review stories and the story writer ([#76](https://github.com/DriesH/swarm/pull/76))
+- Added the story view to Review ([#77](https://github.com/DriesH/swarm/pull/77))
+- Added comments and findings to the story view ([#78](https://github.com/DriesH/swarm/pull/78))
+- Added out-of-date stories and story refresh ([#79](https://github.com/DriesH/swarm/pull/79))
+
+### Fixed
+
+- Paused the creature wait instead of resetting it ([#73](https://github.com/DriesH/swarm/pull/73))
 ## Unreleased
 
 ### Fixed
