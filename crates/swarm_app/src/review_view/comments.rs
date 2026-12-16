@@ -784,6 +784,10 @@ impl ReviewView {
     /// Moves the cursor to the next or previous commentable line. Without a cursor it
     /// goes to the first changed line of the selected file.
     pub(super) fn move_cursor(&mut self, step: isize, cx: &mut Context<Self>) {
+        if let Some(task) = self.task() {
+            self.story.pick(task);
+        }
+
         let all = self.line_positions();
         let current = self.cursor.as_ref().map(|cursor| cursor.pos);
         let side = current.map(|pos| pos.side);

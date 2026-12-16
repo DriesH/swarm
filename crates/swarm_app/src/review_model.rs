@@ -2161,6 +2161,47 @@ pub(crate) fn sample_stale_story(task: TaskId) -> StoryView {
     story
 }
 
+/// The sample story with five lanes that have long labels, and a flow with five steps in
+/// one lane.
+#[cfg(any(test, feature = "snapshot"))]
+pub(crate) fn sample_wide_story(task: TaskId) -> StoryView {
+    let mut view = sample_story(task);
+    let Ok(mut story) = serde_json::from_str::<Story>(&view.json) else {
+        return view;
+    };
+    let lanes = [
+        ("shared", "shared (format)"),
+        ("server", "server (tool, sim, db)"),
+        ("art", "art (drawing)"),
+        ("client", "client (WASM viewer)"),
+        ("web", "web (side panel)"),
+    ];
+
+    story.lanes = lanes
+        .iter()
+        .map(|(id, label)| StoryLane {
+            id: (*id).to_owned(),
+            label: (*label).to_owned(),
+        })
+        .collect();
+
+    for (flow_at, flow) in story.flows.iter_mut().enumerate() {
+        for (step_at, step) in flow.steps.iter_mut().enumerate() {
+            let lane = match (flow_at, step_at) {
+                (0, 0..5) => 1,
+                (0, _) => (step_at - 5) * 3,
+                _ => (flow_at + step_at) % lanes.len(),
+            };
+
+            lanes[lane].0.clone_into(&mut step.lane);
+        }
+    }
+
+    view.json = serde_json::to_string(&story).unwrap_or_default();
+
+    view
+}
+
 /// The new-side numbers of the added lines of a block's first hunk.
 fn added_lines(block: &StoryBlock) -> Vec<u32> {
     let Some(hunk) = block.hunks.first() else {

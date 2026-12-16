@@ -9,9 +9,9 @@ use swarm_protocol::story::{not_in_story_line, out_of_date_line};
 use swarm_protocol::{AgentRole, Event, MessageKind, ReviewSource, StoryView, TaskId};
 
 use crate::Services;
-use crate::agents::{ReviewReady, lock};
+use crate::agents::{ReviewReady, Swarm, lock};
 
-const ASK: &str = "Every worker is done. Start the story writer with `swarm story start`. It writes the review story and reports when it is posted. Do not write the story yourself.";
+const ASK: &str = "The work is done. Start the story writer with `swarm story start`. It writes the review story and reports when it is posted. Do not write the story yourself.";
 
 /// The most bytes of a refresh message.
 const MESSAGE_BYTES: usize = 4 << 10;
@@ -154,7 +154,9 @@ fn decide(services: &Services, ready: &ReviewReady) {
     let agents = &services.agents;
     let task = ready.task;
 
-    if !agents.write_stories() {
+    let write_stories = agents.write_stories();
+    let workerless = ready.swarm == Swarm::Workerless;
+    if !write_stories && !workerless {
         agents.announce_ready(ready);
 
         return;
@@ -167,11 +169,30 @@ fn decide(services: &Services, ready: &ReviewReady) {
                 "cannot read the changes of task {} for a story: {error}",
                 task.0
             );
-            agents.announce_ready(ready);
+            if !workerless {
+                agents.announce_ready(ready);
+            }
 
             return;
         }
     };
+    if workerless {
+        let new_head = agents.notified_head(task).as_deref() != Some(diff.head.as_str());
+        if diff.stat.files == 0 || !new_head {
+            return;
+        }
+    }
+
+    let ready = &ReviewReady {
+        head: workerless.then(|| diff.head.clone()),
+        ..ready.clone()
+    };
+    if !write_stories {
+        agents.announce_ready(ready);
+
+        return;
+    }
+
     let story = match services.projects.story(task) {
         Ok(story) => story.map(|story| story.fingerprint),
         Err(error) => {

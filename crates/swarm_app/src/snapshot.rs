@@ -496,6 +496,20 @@ fn open_review_story_overview(
     open_story(workspace, Page::Overview, cx);
 }
 
+/// The Overview of a story with long lane labels. In the snapshot window the map is about
+/// 580 px wide.
+fn open_review_story_lanes(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
+    let task = workspace.active_task;
+
+    if let Some(id) = workspace.data.diff_id(task) {
+        let story = crate::review_model::sample_wide_story(id);
+
+        workspace.data.store_story(id, Some(story), &[]);
+    }
+
+    open_story(workspace, Page::Overview, cx);
+}
+
 fn open_review_split(workspace: &mut Workspace, _: &mut Window, cx: &mut Context<Workspace>) {
     workspace.set_view(View::Review, cx);
     workspace.set_review_source(ReviewSource::Merged, cx);
@@ -1437,6 +1451,16 @@ pub(crate) fn run(directory: PathBuf, cx: &mut App) {
                 Appearance::Light,
                 "review-story-overview-light.png",
                 Some(open_review_story_overview),
+            ),
+            (
+                Appearance::Dark,
+                "review-story-overview-lanes.png",
+                Some(open_review_story_lanes),
+            ),
+            (
+                Appearance::Light,
+                "review-story-overview-lanes-light.png",
+                Some(open_review_story_lanes),
             ),
             (
                 Appearance::Light,

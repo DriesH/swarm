@@ -488,6 +488,19 @@ struct ReviewWatch {
     /// When the wait for the story ends. From then on a busy story writer and an
     /// unanswered ask do not hold the notice back.
     deadline: Option<Instant>,
+    /// Whether the orchestrator's own work is what the user reviews.
+    swarm: Swarm,
+    /// The head of the Merged diff the last notice was for.
+    head: Option<String>,
+}
+
+/// Whether a task has workers.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Swarm {
+    #[default]
+    WithWorkers,
+    /// No worker besides story writers.
+    Workerless,
 }
 
 /// The swarm is ready for review: the orchestrator rests and every worker is done.
@@ -498,6 +511,11 @@ pub(crate) struct ReviewReady {
     pub(crate) name: String,
     /// The claim of the watch this value was made for.
     pub(crate) claim: u64,
+    /// Whether the task has workers. Without workers the hook checks for new commits.
+    pub(crate) swarm: Swarm,
+    /// The head of the Merged diff this notice is for. Set by the hook, for a task
+    /// without workers.
+    pub(crate) head: Option<String>,
 }
 
 type ReadyHook = Arc<dyn Fn(ReviewReady) + Send + Sync>;
@@ -523,6 +541,9 @@ impl ReviewWatch {
         }
         if !rests {
             self.asked = false;
+            if self.swarm == Swarm::Workerless {
+                self.sent = false;
+            }
             if let StoryHold::Waiting(fingerprint) = self.story {
                 self.story = StoryHold::Asked(fingerprint);
             }
@@ -580,25 +601,32 @@ impl ReviewWatch {
         }
     }
 
-    /// A worker works, so the next time the swarm rests is news again.
-    fn worker_worked(&mut self) {
-        self.sent = false;
+    /// A worker works, so the next time the swarm rests is news again. The work of a
+    /// story writer is no news for a task without workers.
+    fn worker_worked(&mut self, story_writer: bool) {
+        if !(story_writer && self.swarm == Swarm::Workerless) {
+            self.sent = false;
+        }
         if let StoryHold::Waiting(fingerprint) = self.story {
             self.story = StoryHold::Asked(fingerprint);
         }
     }
 }
 
-/// The task has workers and every one of them is done or ended. A story writer does not
-/// count when `ignore_writers` is set.
+/// Every worker of the task is done or ended. A story writer does not count when
+/// `ignore_writers` is set.
 fn workers_done(agents: &[AgentInfo], ignore_writers: bool) -> bool {
-    let mut workers = agents
+    agents
         .iter()
         .filter(|agent| agent.role == AgentRole::Worker)
-        .peekable();
+        .all(|worker| (ignore_writers && worker.story_writer) || !worker.is_busy())
+}
 
-    workers.peek().is_some()
-        && workers.all(|worker| (ignore_writers && worker.story_writer) || !worker.is_busy())
+/// The task has no worker besides story writers.
+fn workerless(agents: &[AgentInfo]) -> bool {
+    !agents
+        .iter()
+        .any(|agent| agent.role == AgentRole::Worker && !agent.story_writer)
 }
 
 /// Gets the agent and whether the user stopped it.
@@ -2155,7 +2183,10 @@ impl Agents {
 
         match agent.info.role {
             AgentRole::Worker if agent.merge.status() == AgentStatus::Working => {
-                lock(&self.reviews).entry(task).or_default().worker_worked();
+                lock(&self.reviews)
+                    .entry(task)
+                    .or_default()
+                    .worker_worked(agent.info.story_writer);
             }
             AgentRole::Worker if !self.is_halted(agent) => self.send_review_if_ready(task),
             AgentRole::Orchestrator => self.check_review(agent, task),
@@ -2181,8 +2212,9 @@ impl Agents {
     }
 
     /// Sends "ready for review" when the orchestrator rests and every worker is done,
-    /// once per round of work. It happens when the last of the two happens, so a worker
-    /// that finishes after the orchestrator rested counts too.
+    /// once per round of work. A task without workers is ready when its orchestrator
+    /// rests; the hook then checks for new commits. It happens when the last of the two
+    /// happens, so a worker that finishes after the orchestrator rested counts too.
     fn send_review_if_ready(&self, task: TaskId) {
         let now = Instant::now();
         let mut reviews = lock(&self.reviews);
@@ -2194,10 +2226,12 @@ impl Agents {
         };
 
         let overdue = watch.overdue(now);
-        let Some((orchestrator, name)) = self.orchestrator_when_workers_are_done(task, overdue)
+        let Some((orchestrator, name, swarm)) = self.orchestrator_when_work_is_done(task, overdue)
         else {
             return;
         };
+
+        watch.swarm = swarm;
 
         if overdue {
             watch.time_out();
@@ -2212,6 +2246,8 @@ impl Agents {
             orchestrator,
             name,
             claim,
+            swarm,
+            head: None,
         };
         let Some(hook) = lock(&self.on_ready).clone() else {
             self.send_ready_notice(&ready);
@@ -2351,8 +2387,19 @@ impl Agents {
         }
     }
 
+    /// The head of the Merged diff the last notice of the task was for.
+    pub(crate) fn notified_head(&self, task: TaskId) -> Option<String> {
+        lock(&self.reviews).get(&task)?.head.clone()
+    }
+
     /// Sends the notice without a check.
     pub(crate) fn send_ready_notice(&self, ready: &ReviewReady) {
+        if let Some(head) = &ready.head
+            && let Some(watch) = lock(&self.reviews).get_mut(&ready.task)
+        {
+            watch.head = Some(head.clone());
+        }
+
         self.send_notice(
             NoticeKind::ReadyForReview,
             &ready.orchestrator,
@@ -2360,26 +2407,34 @@ impl Agents {
         );
     }
 
-    /// The running orchestrator and the task's name, when the task has workers and none
-    /// of them is busy.
-    fn orchestrator_when_workers_are_done(
+    /// The running orchestrator, the task's name and whether the task has workers, when
+    /// no worker is busy.
+    fn orchestrator_when_work_is_done(
         &self,
         task: TaskId,
         ignore_writers: bool,
-    ) -> Option<(AgentInfo, String)> {
+    ) -> Option<(AgentInfo, String, Swarm)> {
         let store = lock(&self.store);
         let found = store
             .list_agents(task)
             .and_then(|agents| Ok((agents, store.task(task)?)));
 
         match found {
-            Ok((agents, Some(task))) if workers_done(&agents, ignore_writers) => agents
-                .into_iter()
-                .find(|agent| {
-                    agent.role == AgentRole::Orchestrator
-                        && agent.lifecycle == AgentLifecycle::Running
-                })
-                .map(|orchestrator| (orchestrator, task.name)),
+            Ok((agents, Some(task))) if workers_done(&agents, ignore_writers) => {
+                let swarm = if workerless(&agents) {
+                    Swarm::Workerless
+                } else {
+                    Swarm::WithWorkers
+                };
+
+                agents
+                    .into_iter()
+                    .find(|agent| {
+                        agent.role == AgentRole::Orchestrator
+                            && agent.lifecycle == AgentLifecycle::Running
+                    })
+                    .map(|orchestrator| (orchestrator, task.name, swarm))
+            }
             Ok(_) => None,
             Err(error) => {
                 log::error!("cannot check whether task {} is ready: {error}", task.0);
@@ -3184,13 +3239,115 @@ mod tests {
     }
 
     #[test]
-    fn a_task_without_workers_is_not_done() {
-        assert!(!done(&[]));
-        assert!(!done(&[member(
+    fn a_task_without_workers_is_done_and_workerless() {
+        assert!(done(&[]));
+        assert!(workerless(&[member(
             AgentRole::Orchestrator,
             AgentLifecycle::Running,
             AgentStatus::Idle
         )]));
+    }
+
+    #[test]
+    fn a_story_writer_is_no_worker_for_the_workerless_rule() {
+        let writer = AgentInfo {
+            story_writer: true,
+            ..worker(AgentLifecycle::Running, AgentStatus::Idle)
+        };
+
+        assert!(workerless(std::slice::from_ref(&writer)));
+        assert!(!workerless(&[
+            writer,
+            worker(AgentLifecycle::Running, AgentStatus::Idle)
+        ]));
+    }
+
+    #[test]
+    fn a_workerless_watch_is_ready_again_when_the_orchestrator_works() {
+        let mut watch = ReviewWatch {
+            swarm: Swarm::Workerless,
+            sent: true,
+            ..ReviewWatch::default()
+        };
+
+        watch.orchestrator_changed(false, false);
+
+        assert!(!watch.sent);
+    }
+
+    #[test]
+    fn the_orchestrator_working_does_not_reset_a_watch_with_workers() {
+        let mut watch = ReviewWatch {
+            sent: true,
+            ..ReviewWatch::default()
+        };
+
+        watch.orchestrator_changed(false, false);
+
+        assert!(watch.sent);
+    }
+
+    #[test]
+    fn a_story_writer_working_does_not_reset_a_workerless_round() {
+        let mut watch = ReviewWatch {
+            swarm: Swarm::Workerless,
+            sent: true,
+            ..ReviewWatch::default()
+        };
+
+        watch.worker_worked(true);
+
+        assert!(watch.sent);
+    }
+
+    #[test]
+    fn a_skipped_claim_is_not_made_again_until_the_orchestrator_works() {
+        let mut watch = ReviewWatch {
+            swarm: Swarm::Workerless,
+            sent: true,
+            ..ReviewWatch::default()
+        };
+
+        watch.orchestrator_changed(true, false);
+        assert!(watch.sent);
+
+        watch.orchestrator_changed(false, false);
+        assert!(!watch.sent);
+    }
+
+    #[test]
+    fn many_updates_of_a_resting_orchestrator_after_a_skip_run_the_hook_once() {
+        let (agents, task, _frames) = agents_with_a_client();
+        let orchestrator = register_in(&agents, &task, None).expect("register");
+        set_lifecycle(&agents, orchestrator.id, AgentLifecycle::Running);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        agents.on_ready(Arc::new(move |_| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }));
+
+        for _ in 0..5 {
+            lock(&agents.reviews)
+                .entry(task.id)
+                .or_default()
+                .orchestrator_changed(true, false);
+            agents.send_review_if_ready(task.id);
+            sleep_for(SHORT);
+        }
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn the_head_of_a_notice_is_remembered() {
+        let (agents, task, frames) = agents_with_a_client();
+        let mut ready = held_ready(&agents, &task, 1);
+        ready.head = Some("abc".to_owned());
+
+        agents.send_ready_notice(&ready);
+
+        assert_eq!(agents.notified_head(task.id).as_deref(), Some("abc"));
+        assert_eq!(notices(&frames).len(), 1);
     }
 
     #[test]
@@ -3269,7 +3426,7 @@ mod tests {
             ..ReviewWatch::default()
         };
 
-        watch.worker_worked();
+        watch.worker_worked(false);
 
         assert!(!watch.sent);
     }
@@ -3312,7 +3469,7 @@ mod tests {
             ..waiting(7)
         };
 
-        watch.worker_worked();
+        watch.worker_worked(false);
 
         assert_eq!(watch.story, StoryHold::Asked(7));
         assert!(!watch.sent);
@@ -3642,6 +3799,8 @@ mod tests {
             orchestrator,
             name: "Task".to_owned(),
             claim,
+            swarm: Swarm::WithWorkers,
+            head: None,
         }
     }
 

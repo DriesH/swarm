@@ -303,7 +303,7 @@ pub fn story_schema() -> Value {
                     "required": ["id", "label"],
                     "properties": {
                         "id": text("The id of the lane. Unique in the story."),
-                        "label": text("The name of the lane.")
+                        "label": text("A short name of one or two words, such as Server or Viewer.")
                     }
                 }
             },

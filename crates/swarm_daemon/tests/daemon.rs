@@ -14054,6 +14054,202 @@ esac"#,
     assert!(!fixture.out.join("story-message").exists());
 }
 
+/// An orchestrator alone in its task. It rests before any commit, then at `go-a`, `go-b`
+/// and `go-c`, and commits `src.txt` before the rests at `go-a` and `go-c`.
+fn lone_orchestrator_fixture(after_first_rest: &str) -> Fixture {
+    notice_fixture(&format!(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go-a
+  printf 'one\ntwo\nthree\n' > src.txt
+  git add src.txt
+  commit "add src"
+  finished
+  mark rested-a
+{after_first_rest}
+  gate go-b
+  working
+  finished
+  mark rested-b
+  gate go-c
+  working
+  printf 'one\ntwo\nthree\nfour\n' > src.txt
+  git add src.txt
+  commit "edit src"
+  finished
+  mark rested-c
+  IFS= read -r message
+  echo "$message" > "$OUT/story-message2"
+  sleep 30
+  ;;
+worker)
+  idle
+  IFS= read -r line
+  working
+{writer}
+  swarm report "story posted" > "$OUT/report.out" 2>&1
+  mark writer-done
+  finished
+  sleep 30
+  ;;
+esac"#,
+        writer = story_script("good", 3),
+    ))
+}
+
+fn start_lone_task(fixture: &Fixture) -> (Daemon, Client, TaskInfo, Repo) {
+    let repo = repo_for_merges();
+    let daemon = Daemon::start_with_settings(&fixture.settings());
+    let (client, task) = start_task(&daemon, &repo);
+
+    (daemon, client, task, repo)
+}
+
+#[test]
+fn an_orchestrator_alone_gives_one_notice_per_new_commit() {
+    let fixture = lone_orchestrator_fixture("");
+    turn_stories_off(&fixture);
+    let (_daemon, mut client, task, _repo) = start_lone_task(&fixture);
+    assert!(
+        client.notices_after_a_pause().is_empty(),
+        "the diff is empty before the first commit"
+    );
+
+    fixture.open_gate("go-a");
+    let notice = client.next_notice();
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        task.agents[0].id,
+        "Agent task",
+    );
+    assert!(client.notices_after_a_pause().is_empty());
+
+    fixture.open_gate("go-b");
+    fixture.read_when_written("rested-b");
+    assert!(
+        client.notices_after_a_pause().is_empty(),
+        "no new commit since the notice"
+    );
+
+    fixture.open_gate("go-c");
+    let notice = client.next_notice();
+    assert_eq!(notice.kind, NoticeKind::ReadyForReview);
+}
+
+#[test]
+fn an_orchestrator_alone_gives_no_notice_when_its_changes_cannot_be_read() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  printf 'one\n' > src.txt
+  git add src.txt
+  commit "add src"
+  git update-ref -d refs/heads/main
+  finished
+  mark rested
+  sleep 30
+  ;;
+esac"#,
+    );
+    turn_stories_off(&fixture);
+    let (_daemon, mut client, _task, _repo) = start_lone_task(&fixture);
+
+    fixture.open_gate("go");
+    fixture.read_when_written("rested");
+
+    assert!(client.notices_after_a_pause().is_empty());
+}
+
+#[test]
+fn an_orchestrator_alone_that_asks_the_user_is_not_ready_for_review() {
+    let fixture = notice_fixture(
+        r#"case "$SWARM_ROLE" in
+orchestrator)
+  idle
+  IFS= read -r line
+  working
+  gate go
+  printf 'one\n' > src.txt
+  git add src.txt
+  commit "add src"
+  swarm notify "Which branch?" > "$OUT/notify.out" 2>&1
+  finished
+  mark rested
+  sleep 30
+  ;;
+esac"#,
+    );
+    turn_stories_off(&fixture);
+    let (_daemon, mut client, _task, _repo) = start_lone_task(&fixture);
+
+    fixture.open_gate("go");
+    fixture.read_when_written("rested");
+    let notices = client.notices_after_a_pause();
+
+    assert_eq!(
+        kinds_and_texts(&notices),
+        [(NoticeKind::NeedsDecision, "Which branch?")]
+    );
+}
+
+#[test]
+fn an_orchestrator_alone_gets_a_story_message_first_and_a_refresh_after_new_commits() {
+    let fixture = lone_orchestrator_fixture(
+        r#"  IFS= read -r message
+  echo "$message" > "$OUT/story-message"
+  working
+  swarm story start > "$OUT/start.out" 2>&1
+  gate story-started
+  finished
+  mark rested-story"#,
+    );
+    let (_daemon, mut client, task, _repo) = start_lone_task(&fixture);
+    assert!(client.notices_after_a_pause().is_empty());
+
+    fixture.open_gate("go-a");
+    let message = client.wait_for_message(|message| message.kind == MessageKind::Story);
+    assert!(
+        message.text.starts_with("The work is done."),
+        "{}",
+        message.text
+    );
+    fixture.read_when_written("writer-done");
+    assert!(client.notices_after_a_pause().is_empty());
+
+    fixture.open_gate("story-started");
+    let notice = client.next_notice();
+    assert_notice(
+        &notice,
+        NoticeKind::ReadyForReview,
+        &task,
+        task.agents[0].id,
+        "Agent task",
+    );
+
+    fixture.open_gate("go-b");
+    fixture.read_when_written("rested-b");
+    assert!(client.notices_after_a_pause().is_empty());
+
+    fixture.open_gate("go-c");
+    let refresh = client.wait_for_message(|message| {
+        message.kind == MessageKind::Story && message.text.contains("out of date")
+    });
+    assert!(
+        refresh.text.starts_with("The review story is out of date."),
+        "{}",
+        refresh.text
+    );
+}
+
 const STORY_START_SCRIPT: &str = r#"case "$SWARM_ROLE" in
 orchestrator)
   idle
@@ -14413,7 +14609,7 @@ fn the_first_story_message_is_the_plain_ask() {
     let message = client.wait_for_message(|message| message.kind == MessageKind::Story);
 
     assert!(
-        message.text.starts_with("Every worker is done."),
+        message.text.starts_with("The work is done."),
         "{}",
         message.text
     );
