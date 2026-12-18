@@ -3,7 +3,7 @@
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, KeyDownEvent, Role, SharedString, Stateful,
-    Window, div, px, relative,
+    Window, div, linear_color_stop, linear_gradient, px, relative,
 };
 use swarm_ui::a11y::accessible;
 use swarm_ui::prelude::*;
@@ -19,10 +19,18 @@ use crate::story_model::StoryModel;
 const ASIDE_WIDTH: f32 = 320.;
 /// Space between the main column and the side panel.
 const COLUMN_GAP: f32 = 28.;
-/// The share of the map's width that the flow titles take.
-const TITLE_SHARE: f32 = 0.34;
+/// The least width of the Flow title column of the map.
+const TITLE_MIN_WIDTH: f32 = 160.;
+/// The width the Flow title column of the map starts from, before it grows or shrinks.
+const TITLE_BASIS_WIDTH: f32 = 220.;
+/// The least width of a lane column of the map.
+const LANE_MIN_WIDTH: f32 = 96.;
+/// The padding on each side of a lane cell of the map.
+const CELL_PADDING: f32 = 6.;
 /// Width of the Reviewed column of the map.
 const REVIEWED_WIDTH: f32 = 96.;
+/// The width of the fade at an edge of the map that hides content.
+const FADE_WIDTH: f32 = 28.;
 /// The side of a dot's target.
 const DOT_TARGET: f32 = 24.;
 /// The rows of the To decide list before Show more.
@@ -37,6 +45,53 @@ fn card(id: &'static str, colors: &ThemeColors) -> Stateful<Div> {
         .border_color(colors.line)
         .bg(colors.panel)
         .overflow_hidden()
+}
+
+/// The widths of the lane columns of the map: room for the most dots the lane has in one
+/// flow, and at least `LANE_MIN_WIDTH`.
+fn lane_widths(model: &StoryModel) -> Vec<f32> {
+    let lanes = model.story.lanes.len().max(1);
+    let mut most = vec![0_usize; lanes];
+
+    for flow in 0..model.flows.len() {
+        let mut counts = vec![0_usize; lanes];
+
+        for step in model.map_order(flow) {
+            if let Some(count) = model.steps.get(step).and_then(|at| counts.get_mut(at.lane)) {
+                *count += 1;
+            }
+        }
+
+        for (most, count) in most.iter_mut().zip(counts) {
+            *most = (*most).max(count);
+        }
+    }
+
+    most.into_iter()
+        .map(|dots| {
+            let dots = f32::from(u16::try_from(dots).unwrap_or(u16::MAX));
+
+            (dots * DOT_TARGET + 2. * CELL_PADDING).max(LANE_MIN_WIDTH)
+        })
+        .collect()
+}
+
+/// A decorative fade from the panel color over an edge of the map that hides content.
+fn fade(selector: &'static str, right: bool, colors: &ThemeColors) -> Div {
+    let (from, to) = if right {
+        (colors.panel.opacity(0.), colors.panel)
+    } else {
+        (colors.panel, colors.panel.opacity(0.))
+    };
+    let edge = div().absolute().top_0().bottom_0().w(px(FADE_WIDTH));
+    let edge = if right { edge.right_0() } else { edge.left_0() };
+
+    edge.debug_selector(move || selector.to_owned())
+        .bg(linear_gradient(
+            90.,
+            linear_color_stop(from, 0.),
+            linear_color_stop(to, 1.),
+        ))
 }
 
 /// A cell of the flow map: it centers what it holds.
@@ -57,6 +112,8 @@ impl ReviewView {
 
         self.story.grid.sync(&sizes, cx);
         self.story.grid.follow_focus(window);
+        self.reveal_focused_dot(model, window);
+        self.reveal_focused_title(model, window, cx);
 
         let facts = format!(
             "{} \u{b7} {} \u{b7} {} \u{b7} {}",
@@ -73,6 +130,7 @@ impl ReviewView {
             .child(
                 text(24.)
                     .id("story-title")
+                    .debug_selector(|| "story-title".to_owned())
                     .role(Role::Heading)
                     .aria_level(1)
                     .aria_label(model.story.title.clone())
@@ -101,6 +159,7 @@ impl ReviewView {
             .id("story-overview")
             .size_full()
             .overflow_y_scroll()
+            .restrict_scroll_to_axis()
             .px(px(PAGE_PADDING))
             .py(px(24.))
             .child(
@@ -251,6 +310,86 @@ impl ReviewView {
         Some(div().px(px(8.)).child(row).into_any_element())
     }
 
+    /// Scrolls the map sideways so the focused dot shows, once per focus.
+    fn reveal_focused_dot(&mut self, model: &StoryModel, window: &Window) {
+        let (row, col) = self.story.grid.active();
+        let focused = model.map_order(row).get(col).is_some()
+            && self.story.grid.handle(row, col).is_focused(window);
+
+        if !focused {
+            self.story.revealed = None;
+            return;
+        }
+
+        let viewport = self.story.map_scroll.bounds().size.width;
+        if self.story.revealed == Some((row, col)) || viewport <= px(0.) {
+            return;
+        }
+
+        let order = model.map_order(row);
+        let lane_of = |step: &usize| model.steps.get(*step).map(|at| at.lane);
+        let lane = order.get(col).and_then(lane_of);
+        let Some(lane) = lane else {
+            return;
+        };
+
+        let before = order
+            .iter()
+            .take(col)
+            .filter(|step| lane_of(step) == Some(lane))
+            .count();
+        let lanes_before: f32 = lane_widths(model).iter().take(lane).sum();
+        let dots = f32::from(u16::try_from(before).unwrap_or(u16::MAX));
+        let left = px(TITLE_MIN_WIDTH + lanes_before + CELL_PADDING + dots * DOT_TARGET);
+        let right = left + px(DOT_TARGET);
+
+        let mut offset = self.story.map_scroll.offset();
+        if left + offset.x < px(0.) {
+            offset.x = -left;
+        } else if right + offset.x > viewport {
+            offset.x = viewport - right;
+        }
+
+        self.story.map_scroll.set_offset(offset);
+        self.story.revealed = Some((row, col));
+    }
+
+    /// Which edges of the flow map hide content: the left and the right one.
+    fn story_map_fades(&self) -> (bool, bool) {
+        let offset = self.story.map_scroll.offset().x;
+        let max = self.story.map_scroll.max_offset().x;
+
+        (offset < px(-0.5), -offset < max - px(0.5))
+    }
+
+    /// Scrolls the map back to its left edge when a flow title takes focus, once per focus.
+    fn reveal_focused_title(
+        &mut self,
+        model: &StoryModel,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        while self.story.titles.len() < model.flows.len() {
+            self.story.titles.push(cx.focus_handle().tab_stop(true));
+        }
+
+        let focused = self
+            .story
+            .titles
+            .iter()
+            .take(model.flows.len())
+            .position(|handle| handle.is_focused(window));
+
+        if focused.is_some() && focused != self.story.title_revealed {
+            let mut offset = self.story.map_scroll.offset();
+
+            offset.x = px(0.);
+            self.story.map_scroll.set_offset(offset);
+        }
+
+        self.story.title_revealed = focused;
+    }
+
     /// The flows by lane: one row per flow, one column per lane, a dot per step.
     fn flow_map(
         &self,
@@ -269,23 +408,37 @@ impl ReviewView {
             if right {
                 cell.w(px(REVIEWED_WIDTH)).flex_none().justify_end()
             } else {
-                cell.w(relative(TITLE_SHARE)).flex_none()
+                cell.flex_basis(px(TITLE_BASIS_WIDTH))
+                    .min_w(px(TITLE_MIN_WIDTH))
+                    .flex_grow_1()
             }
         };
-        let lane_heads = (0..lanes).map(|lane| {
-            let label = model
+        let widths = lane_widths(model);
+        let min_width = TITLE_MIN_WIDTH + REVIEWED_WIDTH + widths.iter().sum::<f32>();
+
+        let lane_heads = widths.iter().enumerate().map(|(lane, width)| {
+            let label: SharedString = model
                 .story
                 .lanes
                 .get(lane)
                 .map(|data| data.label.clone())
-                .unwrap_or_default();
+                .unwrap_or_default()
+                .into();
+            let tooltip = label.clone();
 
             cell(("story-map-lane", lane), Role::ColumnHeader)
-                .flex_1()
+                .debug_selector(move || format!("story-map-lane-{lane}"))
+                .aria_label(label.clone())
+                .tooltip(move |_, cx| Tooltip::text(tooltip.clone(), cx))
+                .flex_basis(px(*width))
+                .min_w(px(*width))
+                .flex_grow_1()
+                .flex_shrink_0()
                 .px(px(10.))
                 .py(px(10.))
                 .child(
                     h_flex()
+                        .w_full()
                         .gap(px(6.))
                         .child(
                             div()
@@ -294,7 +447,16 @@ impl ReviewView {
                                 .rounded_full()
                                 .bg(colors.lane(lane)),
                         )
-                        .child(text(12.).font_weight(FontWeight::MEDIUM).child(label)),
+                        .child(
+                            text(12.)
+                                .debug_selector(move || format!("story-map-lane-label-{lane}"))
+                                .flex_1()
+                                .min_w_0()
+                                .line_clamp(2)
+                                .text_ellipsis()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child(label),
+                        ),
                 )
         });
 
@@ -308,10 +470,24 @@ impl ReviewView {
 
         let key_view = cx.entity();
         let rows: Vec<_> = (0..model.flows.len())
-            .map(|flow| self.map_row(model, flow, lanes, colors, cx))
+            .map(|flow| self.map_row(model, flow, &widths, colors, cx))
             .collect();
 
+        // The scroll range is known after the first paint: show the fades then.
+        if self.story.map_scroll.bounds().size.width <= px(0.) {
+            cx.notify();
+        }
+        let (left_fade, right_fade) = self.story_map_fades();
+
+        let table = v_flex()
+            .flex_none()
+            .w_full()
+            .min_w(px(min_width))
+            .child(header)
+            .children(rows);
+
         card("story-flow-map", colors)
+            .debug_selector(|| "story-flow-map".to_owned())
             .role(Role::Table)
             .aria_label("Flows by lane")
             .aria_row_count(model.flows.len() + 1)
@@ -326,18 +502,31 @@ impl ReviewView {
                     cx.stop_propagation();
                 }
             })
-            .child(header)
-            .children(rows)
+            .child(
+                div()
+                    .relative()
+                    .child(
+                        div()
+                            .id("story-flow-map-scroll")
+                            .overflow_x_scroll()
+                            .restrict_scroll_to_axis()
+                            .track_scroll(&self.story.map_scroll)
+                            .child(table),
+                    )
+                    .children(left_fade.then(|| fade("story-flow-map-fade-left", false, colors)))
+                    .children(right_fade.then(|| fade("story-flow-map-fade-right", true, colors))),
+            )
     }
 
     fn map_row(
         &self,
         model: &StoryModel,
         flow: usize,
-        lanes: usize,
+        widths: &[f32],
         colors: &ThemeColors,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
+        let lanes = widths.len();
         let (done, size) = model.flow_progress(flow);
         let order = model.map_order(flow);
         let accent = colors.accent;
@@ -349,14 +538,20 @@ impl ReviewView {
             .map_or("", |data| data.title.as_str())
             .to_owned();
 
+        let title_focus = self
+            .story
+            .titles
+            .get(flow)
+            .cloned()
+            .unwrap_or_else(|| cx.focus_handle().tab_stop(true));
+
         let title = accessible(
             div().id(("story-map-flow", flow)),
             Role::Button,
             model.flow_label(flow),
         )
         .debug_selector(move || format!("story-map-flow-{flow}"))
-        .focusable()
-        .tab_stop(true)
+        .track_focus(&title_focus)
         .cursor_pointer()
         .min_w_0()
         .rounded(px(4.))
@@ -367,7 +562,7 @@ impl ReviewView {
         }))
         .child(text(13.5).font_weight(FontWeight::MEDIUM).child(flow_title));
 
-        let cells = (0..lanes).map(|lane| {
+        let cells = widths.iter().enumerate().map(|(lane, width)| {
             let dots = order
                 .iter()
                 .enumerate()
@@ -376,10 +571,13 @@ impl ReviewView {
                 .collect::<Vec<_>>();
 
             cell(("story-map-cell", flow * lanes + lane), Role::Cell)
-                .flex_1()
-                .px(px(6.))
+                .flex_basis(px(*width))
+                .min_w(px(*width))
+                .flex_grow_1()
+                .flex_shrink_0()
+                .px(px(CELL_PADDING))
                 .py(px(8.))
-                .child(h_flex().w_full().flex_wrap().children(dots))
+                .child(h_flex().children(dots))
         });
 
         let reviewed_color = if size > 0 && done == size {
@@ -395,8 +593,9 @@ impl ReviewView {
             .border_color(colors.line)
             .child(
                 cell(("story-map-title", flow), Role::RowHeader)
-                    .w(relative(TITLE_SHARE))
-                    .flex_none()
+                    .flex_basis(px(TITLE_BASIS_WIDTH))
+                    .min_w(px(TITLE_MIN_WIDTH))
+                    .flex_grow_1()
                     .px(px(16.))
                     .py(px(12.))
                     .child(title),
@@ -954,6 +1153,30 @@ impl ReviewView {
     /// The focus handle of a dot of the flow map.
     pub(crate) fn story_dot_focus(&self, row: usize, col: usize) -> gpui::FocusHandle {
         self.story.grid.handle(row, col).clone()
+    }
+
+    /// The focus of the title of a flow of the map.
+    pub(crate) fn story_title_focus(&self, flow: usize) -> gpui::FocusHandle {
+        self.story.titles[flow].clone()
+    }
+
+    /// How far the flow map can scroll sideways.
+    pub(crate) fn story_map_max_offset(&self) -> gpui::Pixels {
+        self.story.map_scroll.max_offset().x
+    }
+
+    /// How far the flow map is scrolled sideways, as a number of at most zero.
+    pub(crate) fn story_map_offset(&self) -> gpui::Pixels {
+        self.story.map_scroll.offset().x
+    }
+
+    /// The column of the last dot of a row of the flow map.
+    pub(crate) fn story_map_last_dot_of_row(&self, row: usize) -> usize {
+        self.story
+            .model
+            .as_ref()
+            .and_then(|model| model.flows.get(row))
+            .map_or(0, |range| range.len.saturating_sub(1))
     }
 
     /// The dot that is the Tab stop of the flow map.

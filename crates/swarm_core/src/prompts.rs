@@ -781,6 +781,7 @@ mod tests {
         assert!(STORY.contains("`swarm story get`"));
         assert!(STORY.contains("Keep every step that is not out of date as it is, with its id"));
         assert!(STORY.contains("cover the lines not in the story"));
+        assert!(STORY.contains("short name of one or two words"));
     }
 
     #[test]

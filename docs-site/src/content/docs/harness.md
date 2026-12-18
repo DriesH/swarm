@@ -225,6 +225,6 @@ Swarm sends these messages itself. They arrive like any other message, through `
 | `worker stopped` | The orchestrator | A worker failed to start, or its process ended. |
 | `comment` | The orchestrator | You left [review comments](/swarm/docs/review/). The orchestrator passes each one to the worker that owns the file. |
 | `pr draft` | The orchestrator | You asked for a [pull request](/swarm/docs/pull-requests/). It answers with `swarm pr draft`. |
-| `story` | The orchestrator | Every worker is done and the task has no current story. It answers with `swarm story start`. The message says so when the story is out of date. Swarm holds **Ready for review** until the story writer is done, for at most 20 minutes. |
+| `story` | The orchestrator | The work is done and the task has no current story. It answers with `swarm story start`. The message says so when the story is out of date. Swarm holds **Ready for review** until the story writer is done, for at most 20 minutes. |
 | `write plan` | The grill agent | You clicked **Write plan**. It writes the plan with `swarm plan write`, then runs `swarm exit`. |
 | `approval reset` | The orchestrator | The task changed after you [approved](/swarm/docs/review/#approve) it. The approval and the draft are gone. |

@@ -40,10 +40,10 @@ The first time Review shows a task, it picks **Live** while a worker works, and 
 
 ## Story
 
-On Merged, a task can have a story: the code changes told as flows and steps. **Story | Files** switches between the story and the file diff. The story opens when it matches the Merged diff. It opens on Overview the first time, then on the flow you read last. When the diff has changed since the story, Review opens on Files. Your pick stays. Live has no story.
+On Merged, a task can have a story: the code changes told as flows and steps. **Story | Files** switches between the story and the file diff. The story opens when it matches the Merged diff. It opens on Overview the first time, then on the flow you read last. When the diff has changed since the story, Review opens on Files. When the first story of a task arrives while Review is open, it switches to Story, unless you picked **Story** or **Files**. Your pick stays. Live has no story.
 
 - The left column shows the story title, the commit, how many steps you reviewed, **Overview**, one row per flow and **Other changes**.
-- Overview shows the story title and summary, the flow map and a side panel. The flow map has one row per flow and one column per lane. Each step is a dot in its lane: filled when you reviewed it, a ring when not. Hover a dot for the step. Click it, or press Enter, to open the step. The map is one Tab stop: use the arrow keys to move between dots, Home and End to jump to the ends of a row.
+- Overview shows the story title and summary, the flow map and a side panel. The flow map has one row per flow and one column per lane. Each step is a dot in its lane: filled when you reviewed it, a ring when not. Hover a dot for the step. Click it, or press Enter, to open the step. The map is one Tab stop: use the arrow keys to move between dots, Home and End to jump to the ends of a row. When the map is wider than the window, scroll it sideways; a fade shows the edge that hides more. Scrolling down moves the page, not the map.
 - **Other changes** lists the files the story leaves out of its steps, each with a reason. Click one to see it in Files, where its card shows the reason as a tag.
 - A flow page shows the title, the summary and the lanes. A lane is a part of the system, such as App or Daemon.
 - Each step is a row on the lane rail: its number, title, symbols, **changed** or **unchanged**, and a check. The rail shows which lane a step is in. A bend in the line is a step that moves to another lane.

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FocusHandle, FontWeight, ListState, Pixels, Role,
-    SharedString, Stateful, Window, div, list, px,
+    ScrollHandle, SharedString, Stateful, Window, div, list, px,
 };
 use swarm_protocol::{
     CommentAnchor, DiffLineKind, DiffSide, FileChange, LineAnchor, ReviewComment, ReviewSource,
@@ -153,6 +153,8 @@ impl Notes {
 /// Where the user stands in the story of one task.
 struct TaskStory {
     mode: Mode,
+    /// The user picked the mode. The first story then does not switch it.
+    picked: bool,
     page: Page,
     /// An index into the steps of the story.
     selected: usize,
@@ -339,6 +341,14 @@ pub(super) struct StoryState {
     focus: FocusHandle,
     /// The dots of the flow map on Overview, one Tab stop.
     grid: RovingGrid,
+    /// The sideways scroll of the flow map.
+    map_scroll: ScrollHandle,
+    /// The dot the map last scrolled into view.
+    revealed: Option<(usize, usize)>,
+    /// The focus of the flow titles of the map, one Tab stop each.
+    titles: Vec<FocusHandle>,
+    /// The flow title that the map last scrolled back for.
+    title_revealed: Option<usize>,
 }
 
 impl StoryState {
@@ -354,6 +364,10 @@ impl StoryState {
             list: ListState::new(0, gpui::ListAlignment::Top, px(400.)),
             focus: cx.focus_handle().tab_stop(true),
             grid: RovingGrid::new(),
+            map_scroll: ScrollHandle::new(),
+            revealed: None,
+            titles: Vec::new(),
+            title_revealed: None,
         }
     }
 
@@ -405,6 +419,7 @@ impl StoryState {
                 input.task,
                 TaskStory {
                     mode: if current { Mode::Story } else { Mode::Files },
+                    picked: false,
                     page: Page::Overview,
                     selected: 0,
                     open: None,
@@ -430,6 +445,16 @@ impl StoryState {
 
         let new_story = state.seen != input.story;
         if new_story {
+            let first = state.seen.is_none();
+            let current = input.source == ReviewSource::Merged
+                && fingerprint.is_some()
+                && model.is_current(fingerprint);
+
+            if first && current && !state.picked && notes.open.is_none() {
+                state.mode = Mode::Story;
+                state.page = Page::Overview;
+            }
+
             state.shown.clear();
             state.shown_findings.clear();
             state.open_finding = None;
@@ -459,6 +484,14 @@ impl StoryState {
     pub(super) fn set_mode(&mut self, task: TaskId, mode: Mode) {
         if let Some(state) = self.tasks.get_mut(&task) {
             state.mode = mode;
+            state.picked = true;
+        }
+    }
+
+    /// The user worked in the view of the task, so the first story does not switch it.
+    pub(super) fn pick(&mut self, task: TaskId) {
+        if let Some(state) = self.tasks.get_mut(&task) {
+            state.picked = true;
         }
     }
 

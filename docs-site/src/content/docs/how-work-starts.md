@@ -58,7 +58,7 @@ Review sorts the changed files by worktree, then by path. Each file card names t
 
 ## Review stories
 
-When every worker of a task is done, Swarm asks the orchestrator for a review story before it tells you the task is ready for review. A **story** tells the task's changes as flows. A flow starts at one entry point, such as a request, a command or a user action, and has a step for each part of the code it runs through.
+When every worker of a task is done, or the orchestrator rests in a task without workers and has made a new commit, Swarm asks the orchestrator for a review story before it tells you the task is ready for review. A **story** tells the task's changes as flows. A flow starts at one entry point, such as a request, a command or a user action, and has a step for each part of the code it runs through.
 
 1. The orchestrator starts the **story writer**, a fresh worker that did not write the code. It reads the task's committed changes and its commits.
 2. The story writer posts the story. Swarm checks it against the committed changes and refuses a story that leaves a changed line out. The story writer fixes it and posts again.

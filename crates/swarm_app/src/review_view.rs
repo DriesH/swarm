@@ -661,6 +661,7 @@ impl ReviewView {
 
         self.selected.insert(task, info.key.clone());
         self.tree_cursor.insert(task, Mark::File(info.key.clone()));
+        self.story.pick(task);
 
         true
     }
@@ -884,6 +885,7 @@ impl ReviewView {
             collapsed.insert(key, digest);
         }
 
+        self.story.pick(task);
         self.after_card_change();
         cx.emit(ReviewEvent::MarksChanged(task));
         cx.notify();
@@ -7109,6 +7111,15 @@ mod tests {
         story: impl Fn(usize) -> Option<StoryView> + Send + 'static,
         cx: &mut TestAppContext,
     ) -> StoryHarness<'_> {
+        story_workspace_answering(source, move |read| story(read).map(Some), cx)
+    }
+
+    /// Like `story_workspace_replying`; a read can also answer that the task has no story.
+    fn story_workspace_answering(
+        source: ReviewSource,
+        story: impl Fn(usize) -> Option<Option<StoryView>> + Send + 'static,
+        cx: &mut TestAppContext,
+    ) -> StoryHarness<'_> {
         use crate::daemon::tests::{fake_daemon_replying, real_task_workspace};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use swarm_protocol::{Event, Request};
@@ -7124,10 +7135,7 @@ mod tests {
                         id: None,
                         message: "no story".to_owned(),
                     },
-                    |story| Event::TaskStory {
-                        call,
-                        story: Some(story),
-                    },
+                    |story| Event::TaskStory { call, story },
                 ))
             }
             Request::SetStoryMark {
@@ -7317,6 +7325,34 @@ mod tests {
         redraw(cx);
 
         assert_eq!(reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[gpui::test]
+    fn a_click_on_story_shows_the_story(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, _sent) = story_workspace(
+            ReviewSource::Merged,
+            |_| crate::review_model::sample_stale_story(swarm_protocol::TaskId(7)),
+            cx,
+        );
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+        let review = workspace.read_with(cx, |workspace, _| workspace.review.clone());
+        assert!(!review.read_with(cx, |review, _| review.story_shows()));
+
+        let bounds = cx.debug_bounds("review-show");
+        assert!(bounds.is_some(), "no Show switch");
+        if let Some(bounds) = bounds {
+            let left = gpui::point(
+                bounds.origin.x + bounds.size.width / 4.,
+                bounds.origin.y + bounds.size.height / 2.,
+            );
+            cx.simulate_click(left, Modifiers::none());
+        }
+        redraw(cx);
+
+        assert!(review.read_with(cx, |review, _| review.story_shows()));
     }
 
     #[gpui::test]
@@ -7892,6 +7928,189 @@ mod tests {
         assert!(loaded);
     }
 
+    /// A Review on Merged where the first read finds no story and later reads find
+    /// `story`, with the state of the task made.
+    fn first_story_review(
+        story: fn() -> StoryView,
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        &mut VisualTestContext,
+        Entity<ReviewView>,
+    ) {
+        let (workspace, cx, reads, _marked) = story_workspace_answering(
+            ReviewSource::Merged,
+            move |read| Some((read > 0).then(story)),
+            cx,
+        );
+        let review = story_open(&workspace, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            reads.load(std::sync::atomic::Ordering::SeqCst) == 1 && story_at(&review, cx).is_some()
+        });
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+
+        (workspace, cx, review)
+    }
+
+    fn current_story() -> StoryView {
+        let mut story = crate::review_model::sample_story(swarm_protocol::TaskId(7));
+        story.fingerprint = 5;
+
+        story
+    }
+
+    fn the_story_arrives(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) {
+        workspace.update(cx, |workspace, cx| {
+            workspace.story_changed(swarm_protocol::TaskId(7), cx);
+        });
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(workspace, cx).is_some()
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn the_first_story_switches_review_to_story(cx: &mut TestAppContext) {
+        let (workspace, cx, review) = first_story_review(current_story, cx);
+
+        the_story_arrives(&workspace, cx);
+
+        assert_eq!(
+            story_at(&review, cx).map(|at| (at.0, at.1)),
+            Some((Mode::Story, Page::Overview))
+        );
+    }
+
+    #[gpui::test]
+    fn the_first_story_keeps_the_mode_the_user_picked(cx: &mut TestAppContext) {
+        let (workspace, cx, review) = first_story_review(current_story, cx);
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+
+        the_story_arrives(&workspace, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
+    type FirstStory = Option<(swarm_protocol::TaskId, StoryView)>;
+
+    /// A Review on Files with the files of the sample task, before its first story.
+    fn files_before_the_first_story(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Workspace>,
+        &mut VisualTestContext,
+        Entity<ReviewView>,
+        FirstStory,
+    ) {
+        let (workspace, cx) = setup(cx);
+        let story = workspace.update(cx, |workspace, _| {
+            let id = workspace.data.diff_id(TaskId(0))?;
+            let story = workspace.data.stories.remove(&id)?;
+            workspace.story_sync.loaded.insert(id);
+
+            Some((id, (*story).clone()))
+        });
+        let review = story_open(&workspace, cx);
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+
+        (workspace, cx, review, story)
+    }
+
+    fn the_first_story_is_stored(
+        workspace: &Entity<Workspace>,
+        story: FirstStory,
+        cx: &mut VisualTestContext,
+    ) {
+        workspace.update(cx, |workspace, cx| {
+            if let Some((id, story)) = story {
+                workspace.data.store_story(id, Some(story), &[]);
+            }
+            cx.notify();
+        });
+        redraw(cx);
+    }
+
+    #[gpui::test]
+    fn the_first_story_does_not_switch_while_the_comment_box_is_open(cx: &mut TestAppContext) {
+        let (workspace, cx, review, story) = files_before_the_first_story(cx);
+        let row = first_line_row(&review, cx);
+        click(leaked(format!("review-new-{row}")), cx);
+        click(leaked(format!("review-add-{row}")), cx);
+        assert!(review.read_with(cx, |review, _| review.composer_is_open()));
+
+        the_first_story_is_stored(&workspace, story, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
+    #[gpui::test]
+    fn the_first_story_does_not_switch_after_a_file_was_selected(cx: &mut TestAppContext) {
+        let (workspace, cx, review, story) = files_before_the_first_story(cx);
+        review.update(cx, |review, cx| review.select_file(1, cx));
+
+        the_first_story_is_stored(&workspace, story, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
+    #[gpui::test]
+    fn the_first_story_does_not_switch_after_a_file_card_was_collapsed(cx: &mut TestAppContext) {
+        let (workspace, cx, review, story) = files_before_the_first_story(cx);
+        review.update(cx, |review, cx| review.toggle_collapsed(0, cx));
+
+        the_first_story_is_stored(&workspace, story, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
+    #[gpui::test]
+    fn the_first_story_switches_when_the_user_only_looked_at_the_files(cx: &mut TestAppContext) {
+        let (workspace, cx, review, story) = files_before_the_first_story(cx);
+
+        the_first_story_is_stored(&workspace, story, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Story));
+    }
+
+    #[gpui::test]
+    fn a_story_that_is_not_current_does_not_switch_review(cx: &mut TestAppContext) {
+        let (workspace, cx, review) = first_story_review(
+            || crate::review_model::sample_stale_story(swarm_protocol::TaskId(7)),
+            cx,
+        );
+
+        the_story_arrives(&workspace, cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
+    #[gpui::test]
+    fn a_story_that_replaces_another_does_not_switch_review(cx: &mut TestAppContext) {
+        let (workspace, cx, _reads, _marked) =
+            story_workspace(ReviewSource::Merged, |_| current_story(), cx);
+        let review = story_open(&workspace, cx);
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+        redraw(cx);
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Files, cx));
+
+        workspace.update(cx, |workspace, cx| {
+            let mut replacing = current_story();
+            replacing.marks.clear();
+            workspace
+                .data
+                .store_story(swarm_protocol::TaskId(7), Some(replacing), &[]);
+            cx.notify();
+        });
+        redraw(cx);
+
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+    }
+
     fn story_open(workspace: &Entity<Workspace>, cx: &mut VisualTestContext) -> Entity<ReviewView> {
         let review = open_review(workspace, cx);
         pick_source(workspace, ReviewSource::Merged, cx);
@@ -8008,7 +8227,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn a_story_that_arrives_after_the_diff_leaves_the_view_on_files(cx: &mut TestAppContext) {
+    fn the_first_story_after_the_diff_switches_the_view_to_story(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
         let story = workspace.update(cx, |workspace, _| {
             let id = workspace.data.diff_id(TaskId(0))?;
@@ -8031,7 +8250,7 @@ mod tests {
 
         assert_eq!(before, Some(Mode::Files));
         assert!(!switch_before);
-        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Files));
+        assert_eq!(story_at(&review, cx).map(|at| at.0), Some(Mode::Story));
         assert!(cx.debug_bounds("review-show").is_some());
     }
 
@@ -8321,6 +8540,256 @@ mod tests {
         assert_eq!(end, (1, 3));
         assert_eq!(home, (1, 0));
         assert_eq!(up, (0, 0));
+    }
+
+    fn leaked(selector: String) -> &'static str {
+        Box::leak(selector.into_boxed_str())
+    }
+
+    /// A Review on the Overview of the wide story, in a window `width` px wide.
+    fn wide_story_overview(
+        width: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ReviewView>, &mut VisualTestContext) {
+        wide_story_overview_sized(width, 1000., cx)
+    }
+
+    fn wide_story_overview_sized(
+        width: f32,
+        height: f32,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ReviewView>, &mut VisualTestContext) {
+        let (workspace, cx, _reads, _sent) = story_workspace(
+            ReviewSource::Merged,
+            |_| crate::review_model::sample_wide_story(swarm_protocol::TaskId(7)),
+            cx,
+        );
+        cx.simulate_resize(gpui::size(px(width), px(height)));
+        crate::daemon::tests::wait_until(cx, |cx| {
+            redraw(cx);
+            story_marks(&workspace, cx).is_some()
+        });
+        let review = workspace.read_with(cx, |workspace, _| workspace.review.clone());
+        review.update(cx, |review, cx| review.story_set_mode(Mode::Story, cx));
+        redraw(cx);
+        redraw(cx);
+
+        (review, cx)
+    }
+
+    #[gpui::test]
+    fn long_lane_labels_stay_in_their_own_columns(cx: &mut TestAppContext) {
+        let (_review, cx) = wide_story_overview(1512., cx);
+        let heads: Vec<_> = (0..5)
+            .filter_map(|lane| cx.debug_bounds(leaked(format!("story-map-lane-{lane}"))))
+            .collect();
+        let labels: Vec<_> = (0..5)
+            .filter_map(|lane| cx.debug_bounds(leaked(format!("story-map-lane-label-{lane}"))))
+            .collect();
+
+        let map = cx.debug_bounds("story-flow-map").map(|map| map.size.width);
+
+        assert!(map.is_some_and(|width| (px(570.)..px(590.)).contains(&width)));
+        assert_eq!(heads.len(), 5);
+        assert_eq!(labels.len(), 5);
+        assert!(
+            heads
+                .windows(2)
+                .all(|pair| pair[0].right() <= pair[1].left())
+        );
+        assert!(
+            heads
+                .iter()
+                .zip(&labels)
+                .all(|(head, label)| head.contains(&label.origin) && label.right() <= head.right())
+        );
+    }
+
+    #[gpui::test]
+    fn the_dots_of_a_cell_stay_on_one_line(cx: &mut TestAppContext) {
+        let (_review, cx) = wide_story_overview(1512., cx);
+        let (_, model) = sample_map_order(0);
+        let wide = crate::review_model::sample_wide_story(swarm_protocol::TaskId(0));
+        let marks = wide.marks.clone();
+        let model = StoryModel::new(Rc::new(wide), &marks).unwrap_or(model);
+        let in_lane: Vec<usize> = model
+            .map_order(0)
+            .into_iter()
+            .filter(|step| model.steps.get(*step).is_some_and(|at| at.lane == 1))
+            .collect();
+        let ys: Vec<_> = in_lane
+            .iter()
+            .filter_map(|step| cx.debug_bounds(leaked(format!("story-dot-{step}"))))
+            .map(|bounds| bounds.origin.y)
+            .collect();
+
+        assert_eq!(in_lane.len(), 5);
+        assert_eq!(ys.len(), 5);
+        assert!(ys.windows(2).all(|pair| pair[0] == pair[1]));
+    }
+
+    #[gpui::test]
+    fn a_wide_map_keeps_a_wide_flow_column_without_scrolling(cx: &mut TestAppContext) {
+        let (review, cx) = setup_overview_of_sample(cx);
+        let map = cx.debug_bounds("story-flow-map");
+        let title = cx.debug_bounds("story-map-flow-0");
+        let max = review.read_with(cx, |review, _| review.story_map_max_offset());
+
+        assert!(map.is_some_and(|map| map.size.width > px(580.)));
+        assert!(title.is_some_and(|title| title.size.width > px(160.)));
+        assert_eq!(max, px(0.));
+    }
+
+    fn setup_overview_of_sample(
+        cx: &mut TestAppContext,
+    ) -> (Entity<ReviewView>, &mut VisualTestContext) {
+        let (workspace, cx) = setup(cx);
+        let review = story_open(&workspace, cx);
+
+        (review, cx)
+    }
+
+    fn scroll_over_map(delta: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        let position = cx
+            .debug_bounds("story-flow-map")
+            .map_or_else(gpui::Point::default, |map| map.center());
+
+        cx.simulate_event(gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(delta),
+            modifiers: Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        redraw(cx);
+    }
+
+    fn title_top(cx: &mut VisualTestContext) -> Option<gpui::Pixels> {
+        cx.debug_bounds("story-title").map(|bounds| bounds.origin.y)
+    }
+
+    #[gpui::test]
+    fn a_vertical_scroll_over_the_map_moves_the_page_and_not_the_map(cx: &mut TestAppContext) {
+        let (review, cx) = wide_story_overview_sized(1100., 700., cx);
+        let top = title_top(cx);
+
+        scroll_over_map(gpui::point(px(0.), px(-60.)), cx);
+
+        assert_eq!(
+            review.read_with(cx, |review, _| review.story_map_offset()),
+            px(0.)
+        );
+        assert!(title_top(cx) < top, "{:?} {top:?}", title_top(cx));
+    }
+
+    #[gpui::test]
+    fn a_horizontal_scroll_over_the_map_moves_the_map_and_not_the_page(cx: &mut TestAppContext) {
+        let (review, cx) = wide_story_overview_sized(1100., 700., cx);
+        let top = title_top(cx);
+
+        scroll_over_map(gpui::point(px(-60.), px(0.)), cx);
+
+        assert!(review.read_with(cx, |review, _| review.story_map_offset()) < px(0.));
+        assert_eq!(title_top(cx), top);
+    }
+
+    #[gpui::test]
+    fn focusing_a_flow_title_scrolls_the_map_back_to_the_left(cx: &mut TestAppContext) {
+        let (review, cx) = wide_story_overview(1100., cx);
+        scroll_over_map(gpui::point(px(-60.), px(0.)), cx);
+        let scrolled = review.read_with(cx, |review, _| review.story_map_offset());
+        let handle = review.read_with(cx, |review, _| review.story_title_focus(0));
+
+        cx.update(|window, cx| handle.focus(window, cx));
+        redraw(cx);
+
+        assert!(scrolled < px(0.));
+        assert_eq!(
+            review.read_with(cx, |review, _| review.story_map_offset()),
+            px(0.)
+        );
+    }
+
+    #[gpui::test]
+    fn the_flow_column_does_not_take_all_the_extra_width_of_a_wide_map(cx: &mut TestAppContext) {
+        let (_review, cx) = wide_story_overview(2400., cx);
+        let map = cx.debug_bounds("story-flow-map");
+        let lane = cx.debug_bounds("story-map-lane-0");
+
+        let column = map
+            .zip(lane)
+            .map(|(map, lane)| lane.origin.x - map.origin.x);
+        let lane = lane.map(|lane| lane.size.width);
+
+        assert!(map.is_some_and(|map| map.size.width > px(1300.)), "{map:?}");
+        assert!(
+            column
+                .zip(lane)
+                .is_some_and(|(column, lane)| column <= lane * 2.),
+            "{column:?} {lane:?}"
+        );
+    }
+
+    #[gpui::test]
+    fn the_map_fades_the_edge_that_hides_content(cx: &mut TestAppContext) {
+        let (_review, cx) = wide_story_overview(1100., cx);
+        let at_start = (
+            cx.debug_bounds("story-flow-map-fade-left").is_some(),
+            cx.debug_bounds("story-flow-map-fade-right").is_some(),
+        );
+
+        scroll_over_map(gpui::point(px(-60.), px(0.)), cx);
+        let between = (
+            cx.debug_bounds("story-flow-map-fade-left").is_some(),
+            cx.debug_bounds("story-flow-map-fade-right").is_some(),
+        );
+
+        scroll_over_map(gpui::point(px(-5000.), px(0.)), cx);
+        let at_end = (
+            cx.debug_bounds("story-flow-map-fade-left").is_some(),
+            cx.debug_bounds("story-flow-map-fade-right").is_some(),
+        );
+
+        assert_eq!(at_start, (false, true));
+        assert_eq!(between, (true, true));
+        assert_eq!(at_end, (true, false));
+    }
+
+    #[gpui::test]
+    fn a_map_that_fits_has_no_fade(cx: &mut TestAppContext) {
+        let (_review, cx) = setup_overview_of_sample(cx);
+
+        assert!(cx.debug_bounds("story-flow-map-fade-left").is_none());
+        assert!(cx.debug_bounds("story-flow-map-fade-right").is_none());
+    }
+
+    #[gpui::test]
+    fn focusing_a_dot_scrolled_out_of_view_scrolls_it_in(cx: &mut TestAppContext) {
+        let (review, cx) = wide_story_overview(1100., cx);
+        let max = review.read_with(cx, |review, _| review.story_map_max_offset());
+        let last = review.read_with(cx, |review, _| review.story_map_last_dot_of_row(0));
+        let before = review.read_with(cx, |review, _| review.story_map_offset());
+
+        focus_dot(&review, 0, last, cx);
+        redraw(cx);
+        let after = review.read_with(cx, |review, _| review.story_map_offset());
+
+        assert!(max > px(0.), "the map should scroll");
+        assert_eq!(before, px(0.));
+        assert!(after < px(0.), "{after:?}");
+    }
+
+    #[gpui::test]
+    fn the_arrow_keys_still_move_between_dots_in_a_scrolling_map(cx: &mut TestAppContext) {
+        let (review, cx) = wide_story_overview(1100., cx);
+        focus_dot(&review, 0, 0, cx);
+
+        cx.simulate_keystrokes("right");
+
+        assert_eq!(
+            review.read_with(cx, |review, _| review.story_active_dot()),
+            (0, 1)
+        );
     }
 
     #[gpui::test]
